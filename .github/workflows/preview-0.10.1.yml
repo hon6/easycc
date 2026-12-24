@@ -1,8 +1,8 @@
-name: Publish easyCC 0.10.0 preview
+name: Publish easyCC 0.10.1 preview
 on:
   push:
-    tags:
-      - v0.10.0
+    branches:
+      - release/0.10.1
 permissions:
   contents: write
 jobs:
@@ -15,7 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify installers against the committed manifest
-        working-directory: releases/0.10.0
+        working-directory: releases/0.10.1
         shell: bash
         run: |
           set -euo pipefail
@@ -24,10 +24,10 @@ jobs:
           ' --
           sha256sum -c SHA256SUMS.txt
       - name: Upload verified assets
-        working-directory: releases/0.10.0
+        working-directory: releases/0.10.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
-            --title "easyCC 0.10.0 预览版" --notes-file NOTES.md \
+          gh release create v0.10.1 --verify-tag --prerelease \
+            --title "easyCC 0.10.1 预览版" --notes-file NOTES.md \
             *.dmg *.zip *.tar.gz SHA256SUMS.txt

@@ -1,14 +1,17 @@
 #!/bin/sh
 set -eu
 [ ! -r /etc/profile.d/cbox-env.sh ] || . /etc/profile.d/cbox-env.sh
-rm -f "$HOME/.cache/pcmanfm-socket--1"
+# A UNIX socket on a macOS virtiofs mount can survive the VM but cannot
+# be unlinked by the Linux client. Keep session sockets on the guest disk.
+XDG_CACHE_HOME="$(mktemp -d /tmp/easycc-session.XXXXXXXX)"
+export XDG_CACHE_HOME
 mkdir -p "$HOME/Desktop" "$HOME/Templates" "$HOME/Documents" "$HOME/Downloads" "$HOME/Pictures" "$HOME/.config/tint2" "$HOME/.config/pcmanfm/default" "$HOME/.local/share/applications"
 cd "$HOME/.local/share/applications"
 launcher() {
   cat > "home-$1.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=$1
+Name=$5
 Name[zh_CN]=$2
 Name[zh_TW]=$2
 Name[zh_HK]=$2
@@ -17,11 +20,11 @@ Exec=$4
 Terminal=false
 EOF
 }
-launcher web 浏览器 firefox /usr/local/bin/cbox-browser
-launcher files 文件夹 /usr/share/icons/Humanity/places/48/folder.svg pcmanfm
-launcher text 文本编辑器 /usr/share/icons/Humanity/apps/48/accessories-text-editor.svg mousepad
-launcher calc 计算器 /usr/share/icons/Humanity/apps/48/accessories-calculator.svg galculator
-launcher terminal 终端 utilities-terminal "xterm -fa 'Noto Sans Mono CJK SC' -fs 12 -e bash -l"
+launcher web 浏览器 firefox /usr/local/bin/cbox-browser Browser
+launcher files 文件夹 /usr/share/icons/Humanity/places/48/folder.svg pcmanfm Files
+launcher text 文本编辑器 /usr/share/icons/Humanity/apps/48/accessories-text-editor.svg mousepad "Text Editor"
+launcher calc 计算器 /usr/share/icons/Humanity/apps/48/accessories-calculator.svg galculator Calculator
+launcher terminal 终端 utilities-terminal "xterm -fa 'Noto Sans Mono CJK SC' -fs 12 -e bash -l" Terminal
 if [ ! -f "$HOME/.config/desktop-initialized" ]; then
   for item in files web text calc; do install -m755 "home-$item.desktop" "$HOME/Desktop/$item.desktop"; done
   touch "$HOME/.config/desktop-initialized"

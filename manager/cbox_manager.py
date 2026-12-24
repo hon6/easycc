@@ -1229,6 +1229,15 @@ def validate_env_body(b, creating):
     relay = str(b.get("relay", "")).strip()
     if relay and not re.fullmatch(r"(?:(?:socks5h?|http)://)?(?:[a-zA-Z0-9._%+:~-]+@)?[a-zA-Z0-9.-]+:[0-9]{1,5}", relay.replace("***@", "x@")):
         errs.append("中转代理地址格式不正确")
+    if relay:
+        try:
+            parsed = urlsplit(relay if "://" in relay else "socks5://" + relay)
+            if not parsed.port or not parsed.hostname:
+                raise ValueError
+            if parsed.hostname == px.get("host") and str(parsed.port) == str(px.get("port")):
+                errs.append("中转和落地不能是同一地址")
+        except ValueError:
+            errs.append("中转端口应在 1 到 65535 之间")
     if b.get("udp") and (relay or px.get("type") == "http"):
         errs.append("UDP 仅适用于单跳 SOCKS5")
     return errs, px

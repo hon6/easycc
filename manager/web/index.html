@@ -1435,7 +1435,7 @@ function renderProxies(){
   $("pxEmpty").style.display=PX.length?"none":"block";
   $("pxRows").innerHTML=list.map(p=>{const c=p.check||{};return `<tr data-id="${p.id}" class="${psel.has(p.id)?"sel":""}">
     <td><input type="checkbox" class="cb pcb" ${psel.has(p.id)?"checked":""}></td>
-    <td><div class="nm">${esc(p.name)||'<span class="c-mute">未命名</span>'}</div>${p.group?`<span class="tag">${esc(p.group)}</span>`:""}</td>
+    <td><button class="btn sm" data-pa="edit" title="编辑代理">${esc(p.name)||"未命名"}</button>${p.group?`<span class="tag">${esc(p.group)}</span>`:""}</td>
     <td class="mono" style="font-size:12px">${esc(p.type.toUpperCase())}</td>
     <td><div class="exitip">${esc(p.host)}:${p.port}</div>${relayLabel(p)}<div class="sub2">${p.user?esc(p.user)+(p.hasPass?" · ••••":""):"无认证"}</div></td>
     <td>${c.at?(c.ok?`<div class="exitip">${flag(c.country)} ${esc(c.ip)}</div><div class="sub2">${esc([c.city,c.countryName].filter(Boolean).join(", "))}</div>`:`<span class="st bad"><i></i>不可用</span><div class="sub2" title="${esc(c.error)}">${esc(c.error)}</div>`):'<span class="c-mute">未检测</span>'}</td>
