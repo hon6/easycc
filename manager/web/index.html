@@ -779,6 +779,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
         <div class="f"><label>动态 IP 允许变化的范围</label><select class="in" id="eRule"><option value="country">同一国家（推荐）</option><option value="region">同一州省</option><option value="city">同一城市</option><option value="any">不限地区</option></select></div>
       </div>
       <div class="help" style="margin-bottom:var(--sp-3)">出口 IP 不是固定的那个、或者变出了允许的范围，外网就自动关上，保护账号</div>
+      <div class="row" style="justify-content:space-between;margin-bottom:var(--sp-3)"><span>模拟 GPS · 跟随出口城市<br><span class="help">支持 GPSD 的应用可读取城市级坐标。查询会访问 IPinfo。更改后将重启环境。</span></span><label class="switch"><input type="checkbox" aria-label="模拟 GPS" id="eGPS"><i></i></label></div>
       <div class="row" style="justify-content:space-between"><span>自动转发检测到的端口<br><span class="help">默认关：只转你在「端口」里添加的（像 VS Code）</span></span><label class="switch"><input type="checkbox" id="eFwd"><i></i></label></div>
       <div class="row" style="justify-content:space-between;margin-top:var(--sp-2)"><span>一直运行，不自动休眠<br><span class="help">默认闲置一段时间（设置里调）会停下把内存还给电脑，连接时自动唤醒；挂着长任务的环境可以打开这项</span></span><label class="switch"><input type="checkbox" id="eAwake"><i></i></label></div>
     </div>
@@ -819,7 +820,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
   <div class="f"><label>分组</label><input class="in" id="nodesGroup" placeholder="导入"></div>
   <div class="f"><label>Clash 配置或订阅文件</label><input type="file" class="in" id="nodesFile" accept=".yaml,.yml,.json,.txt"><p class="help">支持 HTTP、SOCKS5 和 Base64 节点列表，最多 2 MiB。只读取节点，不执行规则或脚本。</p></div>
   <div class="f"><label>或输入 HTTPS 订阅地址</label><input class="in" type="password" autocomplete="off" id="nodesUrl" placeholder="https://…"><p class="help">仅在本机下载一次，地址不会保存在代理库。</p></div>
-  <div class="f"><button class="btn" id="nodesLocal">使用本机 Clash</button><p class="help">添加正在监听的本机端口。可在代理编辑里把它选为中转。其他协议请在 Clash 中选择线路，避免选用 DIRECT。</p></div>
+  <div class="f"><button class="btn" id="nodesLocal">使用本机 Clash</button><p class="help">添加本机端口会跟随电脑的 Clash 线路。需要独立节点时，在落地代理的「编辑 → 上游中转」中直接选择。</p></div>
   <div class="help" id="nodesResult" role="status"></div>
  </div>
  <div class="df"><span class="spacer"></span><button class="btn" onclick="closeAll()">完成</button><button class="btn pri" id="nodesSubmit">导入文件或订阅</button></div>
@@ -832,8 +833,8 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
       <div class="f"><label>服务器地址</label><input class="in" id="pxHost"></div><div class="f"><label>端口</label><input class="in" id="pxPort" inputmode="numeric" maxlength="5"></div></div>
     <div class="g2"><div class="f"><label>用户名</label><input class="in" id="pxUser" autocomplete="off"></div><div class="f"><label>密码</label><input class="in" type="password" autocomplete="new-password" id="pxPass"></div></div>
     <label class="row"><input class="cb" id="pxClear" type="checkbox" onchange="$('pxPass').disabled=this.checked">清除已保存的密码</label>
-    <div class="f" style="margin-top:14px"><label>链式代理 · 上游中转</label><select class="in" id="pxRelay"></select>
-    </div>
+    <div class="f" style="margin-top:14px"><label for="pxRelay">链式代理 · 上游中转</label><select class="in" id="pxRelay"></select>
+    <p class="help" id="pxRelayHint"></p></div>
     <label class="row"><input type="checkbox" class="cb" id="pxUDP">支持 UDP<span class="c-mute" id="pxUDPNote"></span></label>
     <p class="help" id="pxBound"></p>
     <div role="status" aria-live="polite" id="pxFeedback"></div>
@@ -1213,6 +1214,7 @@ async function openEditor(env){
   $("eDir").value=env?env.path:"";$("eRoot").value="";setKind(env?env.kind:"dev");$("kindF").style.display=env?"none":"";
   $("eTz").value=env?env.tzOverride:"";$("eLang").value=env?env.acceptLanguage:"";$("eExpect").value=env?env.expectIP:"";$("eRule").value=env&&env.exitRule||"country";$("eRelay").value=env&&!env.relayId?env.relay||"":"";
   $("eScreen").value=env&&env.screen?env.screen:"";if(env&&env.screen&&$("eScreen").value!==env.screen){$("eScreen").insertAdjacentHTML("beforeend",`<option>${esc(env.screen)}</option>`);$("eScreen").value=env.screen}$("eBrowser").value=env&&env.browser||"firefox";$("personaRow").style.display=env?"":"none";EDITING=env&&env.name;$("eCpus").value=env&&env.cpus?env.cpus:"";$("eMem").value=env&&env.memory?env.memory:"4G";
+  $("eGPS").checked=!!env?.virtualGPS;
   $("eAuto").checked=env?env.autostartBrowser:true;$("eFwd").checked=env?!!env.forwardLocalhost:false;$("eAwake").checked=env?!!env.keepAwake:false;$("startNowL").style.display=env?"none":"";
   $("eUDP").checked=!!(env&&env.udp);syncUdp();$("testRes").innerHTML="";renderPick();dtab("base");
   $("mask").classList.add("on");$("drawer").classList.add("on");setTimeout(()=>(env?$("eGroup"):$("eName")).focus(),250);
@@ -1236,7 +1238,7 @@ async function pickFolder(id){const r=await api("/api/pick-folder",{start:$(id).
 async function saveEnv(){
   const body=Object.assign({name:$("eName").value.trim(),group:$("eGroup").value.trim(),note:$("eNote").value.trim(),dir:$("eDir").value.trim(),root:$("eRoot").value.trim(),
     tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:$("eRelay").value.trim(),udp:$("eUDP").checked,screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
-    autostartBrowser:$("eAuto").checked,forwardLocalhost:$("eFwd").checked,keepAwake:$("eAwake").checked,startNow:$("eStart").checked,kind:eKind},drawerProxy());
+    virtualGPS:$("eGPS").checked,autostartBrowser:$("eAuto").checked,forwardLocalhost:$("eFwd").checked,keepAwake:$("eAwake").checked,startNow:$("eStart").checked,kind:eKind},drawerProxy());
   if(!editing&&!body.name){dtab("base");toast("请填环境名称");return}
   if(pMode==="lib"&&!pPicked){dtab("proxy");toast("请选择一个代理");return}
   if(pMode==="custom"&&(!body.proxy.host||!body.proxy.port)){dtab("proxy");toast("请填代理地址和端口");return}
@@ -1445,6 +1447,7 @@ async function importNodes(local){
 $("nodesSubmit").onclick=()=>importNodes(false);
 $("nodesLocal").onclick=()=>importNodes(true);
 function relayLabel(p){
+  if(p?.relayId?.startsWith("clash:"))return '<div class="sub2" title="使用独立 Clash 节点">独立 · '+esc(p.relayName||"Clash 节点")+' → 落地</div>';
   const up=p&&p.relayId&&PX.find(x=>x.id===p.relayId);
   return up?'<div class="sub2">经 '+esc(up.name||up.host+":"+up.port)+' → 落地</div>':"";
 }
@@ -1454,8 +1457,31 @@ function busyButton(button,on){
 }
 let pxSession=0,pxExpiry;
 function editProxy(p){
-  $("pxRelay").innerHTML='<option value="">不使用中转</option>'+PX.filter(x=>x.id!==p.id&&!x.relayId).map(x=>`<option value="${esc(x.id)}">${esc(x.name||x.host)} · ${esc(x.type)} ${esc(x.host)}:${x.port}</option>`).join("");
-  $("pxRelay").value=p.relayId||"";
+  const select=$("pxRelay"),hint=$("pxRelayHint"),independent=id=>id?.startsWith("clash:");
+  let nodes=[],nodeError="";
+  function relayChoices(id){
+    const library=PX.filter(x=>x.id!==p.id&&!x.relayId);
+    function group(name,items,label){
+      if(!items.length)return;
+      const opt=document.createElement("optgroup");opt.label=name;
+      items.forEach(x=>opt.append(new Option(label(x),x.id)));select.append(opt);
+    }
+    select.replaceChildren(new Option("不使用中转",""));
+    group("Clash 独立节点 · 不切换电脑线路",nodes,x=>x.name+" · "+x.type.toUpperCase());
+    group("代理库",library,x=>(x.name||x.host)+" · "+x.type+" "+x.host+":"+x.port+(x.name==="本机 Clash"?"（跟随电脑）":""));
+    if(id && ![...select.options].some(x=>x.value===id)){
+      select.append(new Option((p.relayName||"原中转")+"（暂不可用）",id));
+    }
+    select.value=id||"";
+    explainRelay();
+  }
+  function explainRelay(){
+    const id=select.value;
+    hint.textContent=independent(id)?(nodes.some(n=>n.id===id)?"仅此代理使用该节点。电脑 Clash 保持原线路，节点断开不回退。":"未找到该独立节点，请重新选择并测试。")
+      :id?"使用代理库中的中转。本机 Clash 端口会跟随电脑的选择。"
+      :(nodeError||"可直接选择 Clash 独立节点，或使用代理库里的中转。");
+  }
+  relayChoices(p.relayId);
   const keys=["name","group","type","host","port","user"],field=k=>$("px"+k[0].toUpperCase()+k.slice(1));
   keys.forEach(k=>field(k).value=p[k]??"");
   $("pxPass").value="";$("pxPass").disabled=$("pxClear").checked=false;
@@ -1464,6 +1490,11 @@ function editProxy(p){
   const session=++pxSession,test=$("pxTest"),save=$("pxSave"),status=$("pxFeedback");
   const udp=$("pxUDP"),form=$("mEditProxy").querySelector(".dbody");
   let token="",revision=0;
+  api("/api/proxies/clash-nodes").then(r=>{
+    if(session!==pxSession)return;
+    nodes=r.nodes||[];nodeError=r.message||"";relayChoices(select.value);
+  }).catch(()=>{if(session===pxSession){nodeError="读取本地 Clash 节点失败";explainRelay()}});
+  select.onchange=explainRelay;
   function feedback(text,style="c-mute"){status.className=style;status.textContent=text}
   function invalidate(){
     revision++;token="";clearTimeout(pxExpiry);save.disabled=true;

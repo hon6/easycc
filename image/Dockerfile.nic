@@ -1,5 +1,6 @@
 # 将已载入的旧版环境离线升级，构建过程中也没有网络。
-FROM easycc:latest
+ARG NIC_BASE=easycc:latest
+FROM ${NIC_BASE}
 COPY rootfs/ /
 RUN rm -f /usr/local/bin/mihomo /usr/local/sbin/cbox-mihomo /usr/local/sbin/cbox-hostaccess /usr/local/lib/cbox/probe.py \
  && rm -rf /etc/mihomo /usr/local/lib/cbox/__pycache__ \

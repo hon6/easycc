@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cbox_transfer  # noqa: E402
+import cbox_clash  # noqa: E402
 import cbox_cloud  # noqa: E402
 try:
     VERSION = open(os.path.join(os.path.dirname(HERE), "VERSION")).read().strip()
@@ -370,6 +371,7 @@ def env_info(name, running=None):
         "lastOpened": prof.get("lastOpened", 0), "proxyId": prof.get("proxyId", ""),
         "proxy": {"type": p["type"], "host": p["host"], "port": p["port"], "user": p["user"], "hasPass": bool(p["pass"])},
         "nativeDesktop": IS_MAC and runtime() == "vm",
+        "virtualGPS": conf.get("VIRTUAL_GPS") == "1",
         "offline": conf.get("PROXY_URL") == "offline",
         "exit": {} if conf.get("PROXY_URL") == "offline" else prof.get("exit") or {},
         "root": root, "project": project, "path": root.rstrip("/") + ("/" + project if project else ""),
@@ -405,7 +407,7 @@ def short_path(p):
 
 
 _fwd_restart = {}
-INTERNAL_PORTS = {22, 53, 1053, 5901, 6080, 7681, 7682, 7890, 7892, 9090} | set(range(8765, 8771))
+INTERNAL_PORTS = {22, 53, 1053, 2947, 5901, 6080, 7681, 7682, 7890, 7892, 9090} | set(range(8765, 8771))
 
 
 def parse_forward_list(v):
@@ -509,7 +511,7 @@ def forwarded_ports(name, running):
     """环境里转到电脑 localhost 的端口；运行中但转发进程不在了（App 重开、电脑睡眠后）就重新拉起"""
     st = read_json(os.path.join(inst_dir(name), "ports.json"), None)
     alive = bool(st) and time.time() - st.get("at", 0) < 20
-    if running and not alive and not FAKE and time.time() - _fwd_restart.get(name, 0) > 30:
+    if running and not alive and not FAKE and not active_job(name) and time.time() - _fwd_restart.get(name, 0) > 30:
         _fwd_restart[name] = time.time()
         subprocess.Popen(["bash", CLI, "portfwd", name], env=cli_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          stdin=subprocess.DEVNULL, start_new_session=True)
@@ -1311,7 +1313,8 @@ def create_env(b):
     if relay and "://" not in relay:
         relay = "socks5://" + relay
     update_env(os.path.join(inst_dir(name), "conf", "config.env"),
-               {"HOME_DESKTOP": "1" if kind == "desktop" else "0", "RELAY_URL": relay, "SOCKS_UDP": "1" if b.get("udp") else "0", "EXIT_RULE": b.get("exitRule", "country"),
+               {"VIRTUAL_GPS": "1" if b.get("virtualGPS") is True else "0",
+                "HOME_DESKTOP": "1" if kind == "desktop" else "0", "RELAY_URL": relay, "SOCKS_UDP": "1" if b.get("udp") else "0", "EXIT_RULE": b.get("exitRule", "country"),
                 "FORWARD_LOCALHOST": "1" if b.get("forwardLocalhost") else "0"})
     save_profile(name, {"kind": kind, "group": b.get("group", "").strip(), "note": b.get("note", "").strip(), "proxyId": b.get("proxyId", ""), "relayId": b.get("relayId", ""),
                         "createdAt": int(time.time())})
@@ -1353,6 +1356,8 @@ def edit_env(name, b):
         new_conf["RELAY_URL"] = rv
     if b.get("screen"):
         new_conf["SCREEN"] = b["screen"]
+    if "virtualGPS" in b:
+        new_conf["VIRTUAL_GPS"] = "1" if b["virtualGPS"] is True else "0"
     if "autostartBrowser" in b:
         new_conf["AUTOSTART_BROWSER"] = "1" if b["autostartBrowser"] else "0"
     if b.get("browser") in ("firefox", "chrome"):
@@ -1371,9 +1376,10 @@ def edit_env(name, b):
     msgs = ["已保存"]
     norm = lambda k, v: (v or "country") if k == "EXIT_RULE" else (v or "")   # noqa: E731
     net_changed = any(norm(k, old.get(k)) != norm(k, new_conf.get(k, old.get(k))) for k in ("PROXY_URL", "EXPECT_IP", "TZ_OVERRIDE", "ACCEPT_LANGUAGE", "EXIT_RULE", "RELAY_URL", "SOCKS_UDP"))
-    if running and net_changed:
+    gps_changed = old.get("VIRTUAL_GPS", "0") != new_conf.get("VIRTUAL_GPS", old.get("VIRTUAL_GPS", "0"))
+    if running and (net_changed or gps_changed):
         start_job("restart", name)
-        msgs.append("正在重启环境以重新绑定网卡，新代理不通时保持断网")
+        msgs.append("正在重启环境以重新绑定网卡，新代理不通时保持断网" if net_changed else "正在重启环境以应用模拟 GPS 设置")
     # 项目目录：根目录内直接切换，根目录外要换挂载（easycc project 会处理重启）
     newdir = os.path.expanduser(str(b.get("dir", "")).strip())
     if newdir and newdir.rstrip("/") != env_info(name, running)["path"].rstrip("/"):
@@ -1384,7 +1390,7 @@ def edit_env(name, b):
     if running and new_conf.get("BROWSER") and (old.get("BROWSER") or "firefox") != new_conf["BROWSER"]:
         threading.Thread(target=rt_exec, args=(name, ["/usr/local/sbin/cbox-userland", "restart-browser"], 60), daemon=True).start()
         msgs.append("正在换成 %s（两个浏览器的登录数据各自独立）" % ("Chrome" if new_conf["BROWSER"] == "chrome" else "Firefox"))
-    if running and not net_changed and "forwardLocalhost" in b and (old.get("FORWARD_LOCALHOST", "0") == "1") != bool(b["forwardLocalhost"]):
+    if running and not (net_changed or gps_changed) and "forwardLocalhost" in b and (old.get("FORWARD_LOCALHOST", "0") == "1") != bool(b["forwardLocalhost"]):
         subprocess.Popen(["bash", CLI, "portfwd", name], env=cli_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          stdin=subprocess.DEVNULL, start_new_session=True)
     return {"ok": True, "message": "，".join(msgs)}
@@ -1397,7 +1403,7 @@ def clone_env(name, b):
     body = {"name": new, "offline": src["offline"], "kind": src["kind"], "dir": src["path"] if src["kind"] == "dev" else "", "root": src["root"], "proxy": parse_proxy(conf.get("PROXY_URL", "")),
             "udp": src["udp"], "relay": conf.get("RELAY_URL", ""), "proxyId": src["proxyId"], "expectIP": src["expectIP"], "tzOverride": src["tzOverride"], "acceptLanguage": src["acceptLanguage"],
             "cpus": src["cpus"], "memory": src["memory"], "screen": src["screen"], "group": src["group"], "note": src["note"],
-            "autostartBrowser": src["autostartBrowser"], "browser": src["browser"]}
+            "virtualGPS": src["virtualGPS"], "autostartBrowser": src["autostartBrowser"], "browser": src["browser"]}
     return create_env(body)
 
 
@@ -1750,7 +1756,26 @@ def download_speed(px):
     return ms, round(got * 8 / max(0.001, time.monotonic() - start) / 1e6, 2)
 
 
-def check_proxy(px):
+def check_proxy(px, verify_tls=False):
+    try:
+        with cbox_clash.activate((px.get("relay") or {}).get("host")) as (relay, _):
+            if relay:
+                px = dict(px, relay=relay)
+            result = _check_proxy(px)
+            if verify_tls and not FAKE and result["ok"] and not result.get("mbps"):
+                import ssl
+                try:
+                    sock, _ = _tunnel(px, "1.1.1.1", 443, timeout=6)
+                    with sock, ssl.create_default_context().wrap_socket(sock, server_hostname="1.1.1.1"):
+                        pass
+                except (OSError, ValueError):
+                    return {"ok": False, "error": "HTTPS 连接验证失败，请检查代理或中转", "at": int(time.time())}
+            return result
+    except (OSError, ValueError):
+        return {"ok": False, "error": "独立中转不可用，请检查本机节点或重新选择", "at": int(time.time())}
+
+
+def _check_proxy(px):
     """检测代理：能否连通、延迟、出口 IP、国家 / 城市 / 时区 / 运营商 / 是否机房"""
     if FAKE:
         time.sleep(0.8)
@@ -1877,6 +1902,8 @@ def import_proxies(body):
 def linked_proxy(p, library):
     if not p.get("relayId"):
         return dict(p)
+    if p["relayId"].startswith(cbox_clash.PREFIX):
+        return dict(p, relay=cbox_clash.reference(p["relayId"]))
     first = library.get(p["relayId"])
     if not first or first.get("relayId") or first["id"] == p["id"]:
         raise ValueError("中转节点不可用，请重新选择")
@@ -1916,18 +1943,9 @@ def test_proxy_edit(body):
     if not prepared["ok"]:
         return prepared
     route, key = prepared["route"], prepared["key"]
-    result = check_proxy(route)
+    result = check_proxy(route, verify_tls=True)
     if not result["ok"]:
         return {"ok": False, "message": result.get("error") or "代理连接失败"}
-    if not FAKE and not result.get("mbps"):
-        # A working proxy may rate-limit the speed test. Verify TLS separately.
-        import ssl
-        try:
-            sock, _ = _tunnel(route, "1.1.1.1", 443, timeout=6)
-            with sock, ssl.create_default_context().wrap_socket(sock, server_hostname="1.1.1.1"):
-                pass
-        except (OSError, ValueError):
-            return {"ok": False, "message": "HTTPS 连接验证失败，请检查代理或中转"}
     if route.get("udp"):
         try:
             check_udp(route)
@@ -1982,6 +2000,13 @@ def update_proxy(body, *, preview=False):
                     raise ValueError("中转和落地不能是同一地址")
             except ValueError as exc:
                 return {"ok": False, "message": str(exc)}
+        if new["relayId"].startswith(cbox_clash.PREFIX):
+            chosen = cbox_clash.nodes().get(new["relayId"])
+            if not chosen or not cbox_clash.core():
+                return {"ok": False, "message": cbox_clash.MISSING}
+            new["relayName"] = chosen["name"]
+        else:
+            new.pop("relayName", None)
         if "udp" in body:
             if not isinstance(body["udp"], bool):
                 return {"ok": False, "message": "UDP 选项格式无效"}
@@ -2016,7 +2041,7 @@ def update_proxy(body, *, preview=False):
             is_exit = profile.get("proxyId") == p["id"]
             edits = {"PROXY_URL" if is_exit else "RELAY_URL": build_proxy(new)}
             if is_exit and (new["relayId"] or p.get("relayId")):
-                edits["RELAY_URL"] = build_proxy(library[new["relayId"]]) if new["relayId"] else ""
+                edits["RELAY_URL"] = build_proxy(route["relay"]) if new["relayId"] else ""
             if is_exit and (udp_changed or ("udp" in new and not new["udp"])):
                 edits["SOCKS_UDP"] = "1" if new["udp"] and not edits.get("RELAY_URL", conf.get("RELAY_URL")) else "0"
             if edits.get("SOCKS_UDP", conf.get("SOCKS_UDP")) == "1" and (new["type"] != "socks5" or edits.get("RELAY_URL")):
@@ -2057,7 +2082,7 @@ def check_proxies(ids):
 
     def key(p, lib):
         first = lib.get(p.get("relayId"))
-        return build_proxy(p), build_proxy(first) if first else None
+        return build_proxy(p), p.get("relayId"), build_proxy(first) if first else None
 
     def one(p):
         try:
@@ -2784,9 +2809,13 @@ def clash_source(kind, ident):
             return None
         ex = prof.get("exit") or {}
         relay = parse_proxy(conf["RELAY_URL"]) if conf.get("RELAY_URL") else None
+        if relay and relay["host"].endswith(cbox_clash.SUFFIX):
+            return None
         return ident, parse_proxy(conf["PROXY_URL"]), relay, ex
     for p in proxies():
         if p.get("id") == ident:
+            if p.get("relayId", "").startswith(cbox_clash.PREFIX):
+                return None
             return (p.get("name") or "%s:%s" % (p["host"], p["port"])), dict(p), None, (p.get("check") or {})
     return None
 
@@ -2901,6 +2930,8 @@ def clash_share(kind, ident, lan_ip="", reset=False):
     ip = lan_ip if lan_ip and any(i["ip"] == lan_ip for i in ips) else (ips[0]["ip"] if ips else "")
     text, warn = clash_config(kind, ident, ip)
     if not text:
+        if kind == "proxy" and any(p["id"] == ident and p.get("relayId", "").startswith(cbox_clash.PREFIX) for p in proxies()):
+            return {"ok": False, "message": "独立中转仅限本机，不能通过手机订阅分享"}
         return {"ok": False, "message": "没找到这个代理" if kind == "proxy" else "这个环境没有设置代理"}
     tok = sub_token(kind, ident, reset)
     port = sub_server_port() if ip else 0
@@ -3004,6 +3035,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/envs":
             return self.send(200, list_envs())
+        if u.path == "/api/proxies/clash-nodes":
+            return self.send(200, cbox_clash.options())
         if u.path == "/api/proxies":
             return self.send(200, {"proxies": [proxy_public(p) for p in proxies()]})
         if u.path == "/api/jobs":

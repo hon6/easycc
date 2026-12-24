@@ -24,6 +24,8 @@
 
 在「代理库」中点击「导入订阅」，选择本地文件或粘贴 HTTPS 地址，大小上限为 2 MiB。导入时会跳过重复节点和不支持的协议。也可点击「使用本机 Clash」添加正在监听的端口。
 
+在安装了 Clash Verge Rev 和 Mihomo 的 Mac 上，进入「代理库 → 编辑落地代理 → 上游中转」，可以选择「Clash 独立节点」。easyCC 只读取本机生效配置中直接列出的节点，每个使用它的环境分别运行一个临时的本机中转。电脑上的 Clash 选择、规则和 TUN 设置保持原样。节点删除或配置变化后需重新选择并测试，无法通过手机订阅分享该中转。选择「本机 Clash」端口则会跟随电脑的线路。
+
 编辑落地代理时，可在「上游中转」中指定一个节点。环境和库内检测都会按两跳顺序连接。单跳 SOCKS5 可勾选「支持 UDP」，新绑定的网卡会默认启用该选项。HTTP 和链式代理仅支持 TCP。
 
 点击「测试连接」，通过后 5 分钟内可保存。修改配置后需要重新测试。若勾选 UDP，客户端还会通过 SOCKS5 中继向 1.1.1.1 发送 example.com 的 DNS 测试请求。下载测速与连通性分开显示。修改连接信息会重启正在使用的关联环境，请先保存工作。
@@ -103,6 +105,25 @@ docker compose logs     # 里面有管理后台令牌、VNC 密码
 npm 程序包由电脑本机从国内镜像下载、放进环境的 npm 缓存再安装（环境自己的流量照样全走代理）。清单在 `image/rootfs/usr/local/lib/cbox/agents.py`。
 
 **agent 知道自己在哪**：环境说明（`image/rootfs/usr/local/share/easycc/agent-guide.md`）每次启动由 `cbox-agentenv` 装进 Claude Code 的系统级 `/etc/claude-code/CLAUDE.md`，以及 Codex / Gemini / Qwen / opencode 的全局说明文件（只替换带标记的一段）。核心意思：这里只是 agent 的轻量运行环境（内存小、项目从电脑挂载），读写代码、git 在这里做；装依赖、构建、测试、开发服务器到电脑上做（`ssh host`，技能 `easycc-host`）；外网被关时如实告诉用户，不要绕过。`easycc-env` 输出实时现状（资源、项目在电脑上的路径、能否连电脑、外网状态），Claude Code 每个会话开始时由钩子（`/etc/claude-code/managed-settings.json`）自动带上。
+
+### 环境内的模拟 GPS
+
+在「编辑环境 → 网络」打开「模拟 GPS · 跟随出口城市」。默认关闭。修改时会重启环境，请先保存工作。启动后支持 GPSD JSON 的应用可在环境内连接 `127.0.0.1:2947`。此端口不自动转发。服务提供只读的 WATCH、POLL、VERSION 和设备信息，坐标标为城市级模拟数据。没有硬件卫星数据、NMEA 串流或 GeoClue 接口。
+
+有应用订阅时约每 30 秒经当前网卡请求一次 IPinfo，订阅者共享结果。网络检查关闭、暂停或出口变化时，下一次读取会核对状态。无法验证时返回无定位状态（mode 1），不带经纬度。实际链路中断到发现故障可能有延迟。应用可以识别模拟来源。此开关不更改浏览器权限，也无法决定第三方服务判断的地区。
+
+### 在 Claude Code 中按需查询模拟位置
+
+如需在 Claude Code 中使用 `/easycc-location`，在目标环境内以普通用户执行一次以下命令。技能保存在该环境的用户目录里，也可通过终端命令 `easycc-location` 调用。
+
+```sh
+mkdir -p ~/.claude/skills ~/.local/bin
+cp -Rn /usr/local/share/easycc/skills/easycc-location ~/.claude/skills/
+chmod u+x ~/.claude/skills/easycc-location/scripts/easycc-location
+ln -s ~/.claude/skills/easycc-location/scripts/easycc-location ~/.local/bin/easycc-location
+```
+
+每次查询会通过环境网卡向 IPinfo 发起一次 HTTPS 请求。只有最近 10 分钟内的联网检查通过，且查询前后的出口都与 IPinfo 看到的地址一致，才返回城市级近似坐标。查询结果会标明模拟来源，在 Claude Code 中调用时会进入会话。此功能不修改系统 GPS、浏览器权限或服务端的地区判断。
 
 ## 资源伸缩与休眠
 

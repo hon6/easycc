@@ -422,6 +422,11 @@ cmd_start() {
     ARCH="$(printf %s "$ia" | head -1)"
   fi
   local seed; seed="$(sed -n "s/^FP_SEED=['\"]\{0,1\}\([0-9a-f]*\).*/\1/p" "$(inst_dir "$name")/conf/config.env" | tail -1)"
+  local nic_base="easycc:latest" chrome_policy="$BASE/_chrome/$name.json"
+  if [ "$VM" = 1 ] && [ "$ARCH" = amd64 ] && [ -f "$chrome_policy" ]; then
+    nic_base="easycc:chrome-amd64"
+    "$RT" image inspect "$nic_base" >/dev/null 2>&1 || die "请先恢复本机 Chrome 镜像"
+  fi
   exists "$name" && "$RT" rm -f "$(cname "$name")" >/dev/null 2>&1 || true
   "$RT" rm -f "cbox-$name" >/dev/null 2>&1 || true    # 改名前的容器
   local d; d="$(inst_dir "$name")"
@@ -437,7 +442,8 @@ cmd_start() {
   local tag="easycc:nic-$ARCH"
   local builder=(env)
   if [ "$VM" = 1 ] || [ "${EASYCC_WSL:-}" = 1 ]; then builder=(env DOCKER_BUILDKIT=0); fi
-  "${builder[@]}" "$RT" build --network none --platform "linux/$ARCH" -t "$tag" -f "$ROOT/image/Dockerfile.nic" "$ROOT/image" >/dev/null
+  if [ "$nic_base" != easycc:latest ]; then tag="easycc:nic-chrome-$ARCH"; fi
+  "${builder[@]}" "$RT" build --network none --platform "linux/$ARCH" --build-arg "NIC_BASE=$nic_base" -t "$tag" -f "$ROOT/image/Dockerfile.nic" "$ROOT/image" >/dev/null
   if [ "${EASYCC_WSL:-}" = 1 ]; then
     sock="/run/easycc/$name"; mkdir -p "$sock"; chmod 700 "$sock"
   fi
@@ -446,6 +452,9 @@ cmd_start() {
     -e "NIC_MAC=$(persona_mac "$seed")" -e "INSTANCE=$name" -e "HOST_ROOT=$ROOT_DIR" -e "HOST_VNC_PORT=$PORT" -e "HOST_SSH_PORT=$SSH_PORT" -e "CBOX_RUNTIME=$RT"
     --platform "linux/$ARCH" --cpus "$CPUS" -m "$MEMORY" --shm-size 1g --hostname "$(persona_host "$seed")"
     --sysctl net.ipv6.conf.all.disable_ipv6=1)
+  if [ "$nic_base" != easycc:latest ]; then
+    args+=(--security-opt "seccomp=$chrome_policy")
+  fi
   say "用 $RT 启动 $(cname "$name")"
   # Do not let Docker inject proxies from ~/.docker/config.json.
   if [ "$RT" = docker ]; then

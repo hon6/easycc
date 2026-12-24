@@ -59,7 +59,7 @@ def prepare(d, project, vm):
     if network is None:
         cfg["TZ_OVERRIDE"] = cfg.get("TZ_OVERRIDE") or str(Path("/etc/localtime").resolve()).partition("/zoneinfo/")[2] or "UTC"
         cfg["ACCEPT_LANGUAGE"] = cfg.get("ACCEPT_LANGUAGE") or "zh-CN, zh, en"
-    keys = ("NIC_OFFLINE", "HOME_DESKTOP", "INSTANCE", "NETWORK_ID", "PROJECT", "EXPECT_IP", "EXIT_RULE", "TZ_OVERRIDE", "ACCEPT_LANGUAGE",
+    keys = ("NIC_OFFLINE", "VIRTUAL_GPS", "HOME_DESKTOP", "INSTANCE", "NETWORK_ID", "PROJECT", "EXPECT_IP", "EXIT_RULE", "TZ_OVERRIDE", "ACCEPT_LANGUAGE",
             "SCREEN", "VNC_PASSWORD", "ADMIN_TOKEN", "AUTOSTART_BROWSER", "FP_SEED", "BROWSER", "CHECK_INTERVAL",
             "FORWARD_PORTS", "FORWARD_LOCALHOST", "KITELINE_UPDATE_URL", "PIP_INDEX_URL")
     previous = guest / "config.env"

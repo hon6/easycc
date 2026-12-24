@@ -148,6 +148,20 @@ class NetworkTest(unittest.TestCase):
         self.assertIsNone(nic.route(cfg))
         self.assertNotIn("secret", cfg.read_text())
 
+    def test_virtual_gps_opt_in(self):
+        body = dict(name="home", kind="desktop", proxyId=self.one["id"])
+        self.assertTrue(manager.create_env(body.copy())["ok"])
+        self.assertFalse(manager.env_info("home", False)["virtualGPS"])
+        self.assertIn(2947, manager.INTERNAL_PORTS)
+        with patch.object(manager, "running_names", return_value=({"easycc-home"}, "")), patch.object(manager, "start_job") as start:
+            self.assertTrue(manager.edit_env("home", dict(body, virtualGPS=True))["ok"])
+            start.assert_called_once_with("restart", "home")
+        self.assertTrue(manager.env_info("home", False)["virtualGPS"])
+        nic.prepare(self.base / "home", self.base / "_files/home", False)
+        self.assertEqual(nic.settings(self.base / "home/guest/config.env")["VIRTUAL_GPS"], "1")
+        self.assertTrue(manager.edit_env("home", dict(body, virtualGPS=False))["ok"])
+        self.assertFalse(manager.env_info("home", False)["virtualGPS"])
+
     def test_edit_bound_proxy(self):
         one = self.one["id"]
         self.assertTrue(manager.create_env({"kind":"desktop", "name":"home", "proxyId":one})["ok"])

@@ -14,7 +14,7 @@ DIR = os.environ.get("CBOX_SOCK_DIR", "/run/private/sock")
 FIXED = {"admin": 7681, "vnc": 6080, "ssh": 22}
 TUNNEL_PORT = int(os.environ.get("CBOX_TUNNEL_PORT", "7682"))
 TOKEN = os.environ.get("ADMIN_TOKEN", "")
-INTERNAL = {22, 53, 5901, 6080, 7681, 7682} | set(range(8765, 8771))
+INTERNAL = {22, 53, 2947, 5901, 6080, 7681, 7682} | set(range(8765, 8771))
 
 
 async def pipe(r, w):

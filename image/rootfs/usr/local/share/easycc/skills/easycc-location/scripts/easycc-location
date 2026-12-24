@@ -1,0 +1,57 @@
+#!/usr/bin/python3 -I
+"""Report an approximate city location for the guest's verified exit."""
+import http.client
+import ipaddress
+import json
+from pathlib import Path
+import sys
+import time
+
+
+def checked_exit(run):
+    gate = json.loads((run / "gate.json").read_text())
+    if (not isinstance(gate, dict) or gate.get("open") is not True or gate.get("paused")
+            or (run / "state").read_text().strip() != "running"
+            or any((run / marker).exists() for marker in ("paused", "killswitch"))
+            or not 0 <= time.time() - gate["checkedTs"] <= 600):
+        raise ValueError("Network check unavailable")
+    return ipaddress.ip_address(gate["exitIP"])
+
+
+def lookup():
+    # Use the guest NIC and the same HTTPS provider as cbox-net. No redirects.
+    conn = http.client.HTTPSConnection("ipinfo.io", timeout=10)
+    try:
+        conn.request("GET", "/json", headers={"Accept": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError("Location unavailable")
+        return json.loads(response.read(16384))
+    finally:
+        conn.close()
+
+
+def location(run):
+    expected = checked_exit(run)
+    data = lookup()
+    if (not isinstance(data, dict) or ipaddress.ip_address(data["ip"]) != expected
+            or checked_exit(run) != expected):
+        raise ValueError("Exit changed")
+    latitude, longitude = map(float, data["loc"].split(","))
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise ValueError("Invalid coordinates")
+    result = {"simulated": True, "source": "exit_ip", "precision": "city",
+              "latitude": round(latitude, 2), "longitude": round(longitude, 2)}
+    for key in ("country", "region", "city", "timezone"):
+        value = data[key]
+        if not isinstance(value, str) or not value.strip() or not value.isprintable() or len(value) > 100:
+            raise ValueError("Invalid location")
+        result[key] = value
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(location(Path("/run/cbox")), ensure_ascii=False))
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        sys.exit("无法确认当前出口的模拟位置，请检查 easyCC 联网状态后重试。")

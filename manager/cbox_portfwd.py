@@ -211,22 +211,34 @@ async def ethernet(opts):
         # Only the host-initiated local management sockets stay up.
         await asyncio.Future()
         return
-    while True:
-        child = await asyncio.create_subprocess_exec(opts["gateway"], opts["nic"], opts["mac"], stdin=asyncio.subprocess.PIPE)
+    import cbox_clash
+    while route(opts["ports-file"]) == config:
         try:
-            child.stdin.write(json.dumps(config).encode())
-            await child.stdin.drain()
-            child.stdin.close()
-            while child.returncode is None:
-                await asyncio.sleep(.5)
-                # A changed configuration needs a new gate check. Disconnect first.
-                if route(opts["ports-file"]) != config:
-                    return
-        finally:
-            if child.returncode is None:
-                child.terminate()
-            await child.wait()
+            with cbox_clash.gateway(config) as (live, worker):
+                await run_gateway(opts, live, worker, config, route)
+        except (OSError, ValueError):
+            # No relay means no external network. Keep desktop and SSH available.
+            await asyncio.sleep(5)
         await asyncio.sleep(.5)
+
+
+async def run_gateway(opts, live, worker, config, route):
+    if route(opts["ports-file"]) != config:
+        return
+    child = await asyncio.create_subprocess_exec(opts["gateway"], opts["nic"], opts["mac"], stdin=asyncio.subprocess.PIPE)
+    try:
+        child.stdin.write(json.dumps(live).encode())
+        await child.stdin.drain()
+        child.stdin.close()
+        while child.returncode is None and (worker is None or worker.poll() is None):
+            await asyncio.sleep(.5)
+            # A changed configuration needs a new gate check. Disconnect first.
+            if route(opts["ports-file"]) != config:
+                return
+    finally:
+        if child.returncode is None:
+            child.terminate()
+        await child.wait()
 
 
 async def main(opts, fixed):
@@ -234,6 +246,10 @@ async def main(opts, fixed):
     for hostport, target in fixed:
         host, port = hostport.rsplit(":", 1)
         servers.append(await asyncio.start_server(fixed_handler(target), host, int(port)))
+    if opts.get("pidfile"):
+        with open(opts["pidfile"], "w") as f:
+            f.write(str(os.getpid()))
+        opts["owns_ports"] = True
     tasks = [s.serve_forever() for s in servers]
     if opts.get("tunnel") and opts.get("token"):
         tasks.append(Forwarder(opts["tunnel"], opts["token"], opts.get("state"), opts.get("ports-file", ""), opts.get("auto") == "1").sync_loop())
@@ -252,15 +268,12 @@ if __name__ == "__main__":
         else:
             hp, target = a.split("=", 1)
             fixed.append((hp, target if ":" in target.split("/")[0] else "unix:" + target))
-    if opts.get("pidfile"):
-        with open(opts["pidfile"], "w") as f:
-            f.write(str(os.getpid()))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         asyncio.run(main(opts, fixed))
     finally:
         for k in ("pidfile", "state"):
-            if opts.get(k):
+            if opts.get("owns_ports") and opts.get(k):
                 try:
                     os.remove(opts[k])
                 except OSError:

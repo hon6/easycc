@@ -87,6 +87,9 @@ SSHCONF
 websockify --web /usr/share/novnc 6080 127.0.0.1:5901 >"$RUN/novnc.log" 2>&1 &
 python3 -I /usr/local/lib/cbox/admin.py >"$RUN/admin.log" 2>&1 &
 echo running > "$RUN/state"
+if [ "${VIRTUAL_GPS:-0}" = 1 ]; then
+  setsid runuser -u dev -- env -i PATH=/usr/bin:/bin HOME=/home/dev /usr/bin/python3 -I /usr/local/lib/cbox/virtual_gps.py </dev/null >"$RUN/virtual-gps.log" 2>&1 &
+fi
 LOG "就绪：管理后台 容器 7681 端口（令牌 ${ADMIN_TOKEN}，打开 http://<主机>:<映射端口>/login?k=${ADMIN_TOKEN}）"
 LOG "      浏览器桌面 容器 6080 端口（VNC 密码 ${VNC_PASSWORD}）；SSH 容器 22 端口（用户 dev，仅公钥）"
 

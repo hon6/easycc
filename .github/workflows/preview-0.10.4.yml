@@ -1,0 +1,59 @@
+name: Publish easyCC 0.10.4 preview
+on:
+  push:
+    branches:
+      - release/0.10.4
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'hon6/easycc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download installer updates
+        working-directory: releases/0.10.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r hash file; do
+            url="https://easycc.betac.cn/releases/patches/$file"
+            size=$(curl -fsSI --retry 4 "$url" | awk 'tolower($1) == "content-length:" {print int($2)}')
+            [[ "$size" =~ ^[1-9][0-9]*$ ]]
+            export url file size
+            seq 0 $(( (size-1) / 2097152 )) | xargs -P 8 -n 1 bash -ec '
+              start=$(($1 * 2097152))
+              end=$((start + 2097151))
+              if ((end >= size)); then end=$((size - 1)); fi
+              part=$(printf "%s.part%05d" "$file" "$1")
+              curl -fsS --connect-timeout 20 --max-time 180 --retry 5 --retry-all-errors -r "$start-$end" -o "$part" "$url"
+              test "$(stat -c %s "$part")" = "$((end-start+1))"
+            ' --
+            cat "$file".part* > "$file"
+          done < patches.sha256
+          sha256sum -c patches.sha256
+      - name: Rebuild and verify installers against the release manifest
+        working-directory: releases/0.10.4
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v0.10.2 -D ../0.10.2 -p '*.dmg' -p '*.tar.gz' -p '*.zip' --clobber
+          (cd ../0.10.2 && sha256sum -c SHA256SUMS.txt)
+          for patch in *.zst; do
+            name=${patch%.zst}
+            zstd -q -d --long=29 --patch-from="../0.10.2/${name/0.10.4/0.10.2}" "$patch" -o "$name"
+          done
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload verified assets
+        working-directory: releases/0.10.4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.10.4 --verify-tag --prerelease \
+            --title "easyCC 0.10.4 预览版" --notes-file NOTES.md \
+            *.dmg *.zip *.tar.gz SHA256SUMS.txt
