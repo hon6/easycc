@@ -232,7 +232,7 @@ footer .sp{flex:1}
     <div class="views" role="tablist" aria-label="界面截图">
       <button role="tab" aria-selected="true" data-src="img/envs.webp" data-h="1433" data-note="环境列表：每行一个环境，出口、状态、资源占用都在这里。">环境列表</button>
       <button role="tab" aria-selected="false" data-src="img/view-edit.webp" data-h="1433" data-note="编辑环境：代理、项目目录、出口规则、浏览器、CPU 和内存，都在右边的抽屉里改。">编辑环境</button>
-      <button role="tab" aria-selected="false" data-src="img/view-proxies.webp" data-h="1433" data-note="代理库：批量导入，检测出口 IP 和延迟，标出是机房还是住宅 IP。">代理库</button>
+      <button role="tab" aria-selected="false" data-src="img/view-proxies.webp" data-h="1433" data-note="代理库：批量导入，检测出口 IP、延迟和下载速率，标出是机房还是住宅 IP。">代理库</button>
       <button role="tab" aria-selected="false" data-src="img/view-settings.webp" data-h="1433" data-note="设置：选运行时，开关资源自动伸缩，设定闲置多久休眠，管理存储位置。">设置</button>
     </div>
     <p class="views-note" id="shotNote">环境列表：每行一个环境，出口、状态、资源占用都在这里。</p>
@@ -244,16 +244,16 @@ footer .sp{flex:1}
 <section id="how"><div class="wrap">
   <div class="sec-head"><h2>环境里的流量只有一条路可走</h2>
     <p>防火墙先把所有出站连接拦下，只留一条经过你的代理的路。防火墙装不上，环境就不启动。</p></div>
-  <div class="chain" role="img" aria-label="流量路径：环境里的程序，经过防火墙和本地代理核心，再到你的代理，最后从出口 IP 出去">
+  <div class="chain" role="img" aria-label="流量路径：环境里的程序，经过隔离网卡和外部网关，再到你的代理，最后从出口 IP 出去">
     <div class="hop"><b>环境里的程序</b><span>Agent、浏览器、终端，跑在独立的 Ubuntu 里</span><i></i></div>
-    <div class="hop"><b>防火墙</b><span>TCP 透明转给代理核心，UDP、ICMP、IPv6 全部封掉</span><em>直连一律拒绝</em><i></i></div>
-    <div class="hop"><b>代理核心</b><span>接管 DNS，查询也经代理发出，不走本地解析</span><i></i></div>
+    <div class="hop"><b>隔离网卡</b><span>工作环境只接一张虚拟网卡，断开时没有备用出口</span><em>直连一律拒绝</em><i></i></div>
+    <div class="hop"><b>外部网关</b><span>在工作环境外连接代理，DNS 查询也经代理加密发送</span><i></i></div>
     <div class="hop"><b>你的代理</b><span>socks5 或 http，可以再串一层中转</span><i></i></div>
     <div class="hop"><b>出口 IP</b><span>网站看到的地址。时区、语言跟着它走</span></div>
   </div>
   <ul class="rules">
     <li><b>检查通过才放行</b><span>启动时外网先关着。出口地区、DNS、时区、浏览器语言等十多项检查都通过，才把外网打开。</span></li>
-    <li><b>出口变了就断网</b><span>放行后每 5 分钟复查。出口 IP 跳出你允许的范围，外网立刻关上。</span></li>
+    <li><b>出口变了就断网</b><span>放行后每 5 分钟复查。检测到出口 IP 超出允许范围后关闭外网。</span></li>
     <li><b>没通过也能干活</b><span>终端、文件、本地服务照常用，只是不能上网。后台会自动重试。</span></li>
   </ul>
 </div></section>
@@ -266,7 +266,7 @@ footer .sp{flex:1}
   <div class="wide first">
     <div class="say"><div><h3>代理库：先测再用</h3>
       <p>代理一行一条粘贴进来，客户端替你测出它真正的出口。</p></div>
-      <ul><li>出口 IP、国家、城市、延迟</li><li>机房 IP 还是住宅 IP</li><li>哪个环境正在用它</li><li>生成手机订阅，手机和环境走同一个出口</li></ul></div>
+      <ul><li>出口 IP、国家、城市、延迟和下载速率</li><li>机房 IP 还是住宅 IP</li><li>哪个环境正在用它</li><li>生成手机订阅，手机和环境走同一个出口</li></ul></div>
     <figure><img src="img/proxies.webp" width="2380" height="864" loading="lazy" alt="代理库页面：六条代理，每条显示类型、地址、出口 IP 和城市、延迟、IP 类型"></figure>
   </div>
 
@@ -311,8 +311,8 @@ footer .sp{flex:1}
   <div class="sec-head"><h2>从安装到开始写代码</h2><p>不用懂 Docker，也不用自己配防火墙。</p></div>
   <ol class="steps">
     <li><b>安装客户端</b><span>Mac 和 Windows 自带运行环境。Linux 用系统里的 Docker 或 Podman。</span></li>
-    <li><b>添加代理</b><span>在代理库里粘贴 socks5 或 http 代理，点检测，看出口和延迟。</span></li>
-    <li><b>新建环境</b><span>选代理和项目目录。第一次要在本机构建环境镜像，大约 5 到 10 分钟。</span></li>
+    <li><b>添加代理</b><span>在代理库里粘贴 socks5 或 http 代理，点检测，看出口、延迟和下载速率。</span></li>
+    <li><b>新建环境</b><span>家用桌面可先离线，再从代理库选择节点绑定网卡。点击项目目录下的显示器图标打开桌面。Mac 和 Windows 首次需下载约 803 MiB 的环境底包。</span></li>
     <li><b>装上 Agent</b><span>环境后台里点安装，然后用终端、VS Code 或手机接着干活。</span></li>
   </ol>
 </div></section>
@@ -339,22 +339,22 @@ footer .sp{flex:1}
       <article class="topic" id="g-proxy"><h3>代理与出口</h3>
         <p>环境里的流量只能经你给的代理出去。easyCC 不提供代理，用你自己的。</p>
         <div class="cols"><div><h4>有什么</h4><ul>
-          <li>socks5 和 http 代理，支持账号密码</li><li>链式代理：经中转再到落地节点，域名在落地节点解析</li>
-          <li>在线换代理：先测试再应用，新代理不通自动恢复原来的</li>
+          <li>socks5 和 http 代理，支持账号密码</li><li>支持链式代理。工作环境的 DNS 查询经代理发送到 1.1.1.1 的加密 DNS 服务</li>
+          <li>在客户端编辑网卡绑定，重启环境后生效。代理断开时不会切换到直连</li>
           <li>出口规则：固定 IP，或限定同一国家、州省、城市</li><li>手机订阅：生成 Clash 订阅二维码</li></ul></div>
           <div><h4>怎么做</h4><ol>
           <li>侧栏「代理库」右边的加号，一行一条粘贴，例如 <code>socks5://user:pass@1.2.3.4:1080</code></li>
-          <li>点「全部检测」</li><li>新建或编辑环境时从代理库里选</li></ol>
-          <p class="note">长期使用建议选住宅 IP，机房 IP 更容易被网站限制。</p></div></div>
+          <li>点「导入订阅」可导入配置文件、HTTPS 订阅或本机 Clash 端口，再点「全部检测」</li><li>在代理库点「编辑」设置上游中转，再选落地节点绑定网卡</li></ol>
+          <p class="note">工作环境无需设置代理。出口 IP、延迟、虚拟网卡和协议限制仍可能被识别。只有单跳 SOCKS5 支持可选 UDP 转发。</p></div></div>
       </article>
 
       <article class="topic" id="g-check"><h3>联网检查</h3>
         <p>环境启动时外网是关着的，检查全部通过才打开。</p>
         <div class="cols"><div><h4>查什么</h4><ul>
-          <li>防火墙已生效，直连确实被拒绝</li><li>代理能连上，透明转发和代理是同一个出口</li><li>IPv6 已封锁，DNS 由代理接管</li>
+          <li>防火墙已生效，直连确实被拒绝</li><li>网卡能通过外部网关访问网络</li><li>IPv6 已封锁，DNS 由代理接管</li>
           <li>出口地区符合出口规则</li><li>系统时区、浏览器时区和语言与出口一致</li></ul></div>
           <div><h4>没通过怎么办</h4><ol>
-          <li>打开环境后台的「网络与代理」，看哪一项没过</li><li>换代理，或点「以当前出口为准」重新记录出口</li><li>后台会自动重试，通过后外网自己打开</li></ol></div></div>
+          <li>打开环境后台的「网络」，看哪一项没过</li><li>在客户端换代理，或点「以当前出口为准」重新记录出口</li><li>后台会自动重试，通过后外网自己打开</li></ol></div></div>
       </article>
 
       <article class="topic" id="g-agent"><h3>AI Agent</h3>
@@ -371,7 +371,7 @@ footer .sp{flex:1}
       <article class="topic" id="g-browser"><h3>环境浏览器</h3>
         <p>每个环境自带一个在网页里打开的浏览器桌面。</p>
         <div class="cols"><div><h4>有什么</h4><ul>
-          <li>Firefox 或 Chrome，英文界面，锁定走代理</li><li>关掉了 WebRTC、定位和 DoH，不会漏出真实 IP</li>
+          <li>Firefox 或 Chrome，语言和时区跟随出口，部分应用需要额外语言包</li><li>关闭 WebRTC、定位和浏览器独立 DoH</li>
           <li>环境里的 <code>localhost</code> 就是环境自己的：Agent 起的开发服务器，在这里直接打开</li></ul></div>
           <div><h4>把链接送进去</h4><ol>
           <li>客户端里点环境行的链接按钮</li><li>或者把「设置」里的「发送到 easyCC」拖到电脑浏览器的书签栏</li>
@@ -408,7 +408,7 @@ footer .sp{flex:1}
           <li><b>自动唤醒</b>：启动、打开链接、SSH 或 VS Code 连接时唤醒</li></ul></div>
           <div><h4>在哪设置</h4><ol>
           <li>「设置」页的「资源」：开关自动伸缩，选闲置多久休眠</li><li>编辑环境的「网络」页：打开「一直运行，不自动休眠」</li></ol>
-          <p class="note">自动伸缩支持 Docker、Podman 和 easyCC 自带的虚拟机。Apple container 不能在运行中调整，只做休眠。</p></div></div>
+          <p class="note">自动伸缩支持 Docker、Podman 和 easyCC 自带的虚拟机。</p></div></div>
       </article>
 
       <article class="topic" id="g-move"><h3>导出、导入与复制</h3>
@@ -425,7 +425,7 @@ footer .sp{flex:1}
         <p>每个环境自己的控制台，从客户端的环境行里打开。只监听本机，别人访问不到。</p>
         <div class="cols"><div><h4>各页做什么</h4><ul>
           <li><b>总览</b>：流量路径、出口 IP、检查评分</li><li><b>Agent</b>：安装、切换默认 Agent</li>
-          <li><b>网络与代理</b>：每项检查的结果，在线换代理，暂停或恢复外网</li><li><b>项目目录</b>：浏览并切换当前项目</li>
+          <li><b>网络</b>：查看检查结果，暂停或恢复外网</li><li><b>项目目录</b>：浏览并切换当前项目</li>
           <li><b>手机 · Kiteline</b>：配对二维码和验证码，版本和更新</li><li><b>维护</b>：一键重置环境，项目文件不动</li></ul></div>
           <div><h4>打开方式</h4><ol>
           <li>开发环境：点环境行里的后台按钮</li><li>浏览器环境：环境行菜单里的「环境后台」</li><li>命令行：<code>easycc admin us1</code></li></ol></div></div>
@@ -457,20 +457,20 @@ footer .sp{flex:1}
 
 <!-- ===== 下载 ===== -->
 <section id="download"><div class="wrap">
-  <div class="sec-head"><h2>下载</h2><p>完全免费，不用注册账号。</p></div>
+  <div class="sec-head"><h2>下载</h2><p>0.10.0 为预览版。<a href="/releases/SHA256SUMS-0.10.0.txt">校验下载文件</a> · <a href="https://github.com/hon6/easycc/releases">GitHub Releases</a></p></div>
   <div class="dl">
-    <div class="plat"><h3>macOS<small>0.9.3，macOS 12 及以上</small></h3>
-      <div><p>macOS 26 起用系统自带的 Apple container，更早的系统用 App 自带的小虚拟机，不用另装 Docker。</p>
-        <p>经过苹果公证，下载后拖进「应用程序」直接打开。</p></div>
-      <div class="acts"><a class="btn solid" href="/dl/easyCC-0.9.3-mac-arm64.dmg">Apple 芯片版</a><a class="btn" href="/dl/easyCC-0.9.3-mac-intel.dmg">Intel 版</a></div></div>
-    <div class="plat"><h3>Windows<small>0.9.3 预览版，Windows 10 和 11</small></h3>
+    <div class="plat"><h3>macOS<small>0.10.0 预览版</small></h3>
+      <div><p>内置虚拟机。Apple 芯片需 macOS 13 或更高版本及 Rosetta，Intel 需 macOS 12 或更高版本。</p>
+        <p>使用本地签名，未经 Apple 公证。macOS 可能阻止打开。</p></div>
+      <div class="acts"><a class="btn solid" href="/releases/easyCC-0.10.0-mac-arm64.dmg">Apple 芯片版</a><a class="btn" href="/releases/easyCC-0.10.0-mac-intel.dmg">Intel 版</a></div></div>
+    <div class="plat"><h3>Windows<small>0.10.0 预览版，Windows 10 和 11</small></h3>
       <div><p>使用系统自带的 WSL2，安装程序会自动配置。</p><p>解压后双击「安装 easyCC.cmd」。</p></div>
-      <div class="acts"><a class="btn solid" href="/dl/easycc-windows-x64-0.9.3.zip">下载 Windows 版</a></div></div>
-    <div class="plat"><h3>Linux<small>0.9.3，x86_64</small></h3>
-      <div><p>需要系统里已经装好 Docker 或 Podman。</p>
+      <div class="acts"><a class="btn solid" href="/releases/easycc-windows-x64-0.10.0.zip">下载 Windows 版</a></div></div>
+    <div class="plat"><h3>Linux<small>0.10.0 预览版，x86_64</small></h3>
+      <div><p>需要 Docker 或 Podman 和 /dev/net/tun。</p>
         <pre>tar xzf easycc-linux-*.tar.gz
-cd easycc-linux-* &amp;&amp; ./install.sh</pre></div>
-      <div class="acts"><a class="btn solid" href="/dl/easycc-linux-x86_64-0.9.3.tar.gz">下载 Linux 版</a></div></div>
+cd easycc-linux-x86_64-0.10.0 &amp;&amp; ./install.sh</pre></div>
+      <div class="acts"><a class="btn solid" href="/releases/easycc-linux-x86_64-0.10.0.tar.gz">下载 Linux 版</a></div></div>
   </div>
 </div></section>
 
@@ -482,8 +482,8 @@ cd easycc-linux-* &amp;&amp; ./install.sh</pre></div>
     <details><summary>代理要自己准备吗？</summary><p>要。easyCC 不提供代理，你在代理库里填自己的 socks5 或 http 代理。</p></details>
     <details><summary>我的代码会被上传吗？</summary><p>不会。项目目录是从你的电脑挂进环境的，代码一直在你自己的硬盘上，环境数据也都存在本机。</p></details>
     <details><summary>环境占多少电脑资源？</summary><p>每个环境默认上限是 4 核、4G 内存，可以改。实际占用按用量来。闲置超过设定时间会自动休眠，内存全部还给电脑。</p></details>
-    <details><summary>联网检查没通过怎么办？</summary><p>打开环境后台的「网络与代理」页，看哪一项没过。常见原因是代理不通、出口地区不在支持范围，或者出口 IP 和上次不一样。换代理，或点「以当前出口为准」，后台会自动重试。</p></details>
-    <details><summary>Apple 芯片的 Mac 能用吗？</summary><p>能。默认的环境镜像是 amd64，带 Kiteline，经 Rosetta 运行。也可以构建 arm64 原生镜像，更快，但没有 Kiteline。</p></details>
+    <details><summary>联网检查没通过怎么办？</summary><p>打开环境后台的「网络」页，看哪一项没过。常见原因是代理不通、出口地区不在支持范围，或者出口 IP 和上次不一样。在客户端换代理，或点「以当前出口为准」，后台会自动重试。</p></details>
+    <details><summary>Apple 芯片的 Mac 能用吗？</summary><p>能。默认的环境镜像是 amd64，带 Kiteline，经 Rosetta 运行。当前 Mac 预览版只提供 amd64 环境底包。</p></details>
     <details><summary>easyCC 会收集哪些数据？</summary><p>客户端默认每 10 分钟发一次匿名使用统计：一个随机设备号、系统版本、CPU 和内存大小、客户端版本、环境数量和用量、出口国家、装了哪些 Agent。不发环境名、备注、项目、代理地址、出口 IP 和任何登录数据，服务器也不记录你的 IP。在「设置」页的「隐私」里可以关掉。</p></details>
   </div>
 </div></section>
@@ -507,8 +507,8 @@ cd easycc-linux-* &amp;&amp; ./install.sh</pre></div>
 (function(){
   var a=document.getElementById("heroDl"),p=((navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||"")+" "+navigator.userAgent;
   if(/iPhone|iPad|Android/i.test(p))return;
-  if(/Win/i.test(p)){a.textContent="下载 Windows 版";a.href="/dl/easycc-windows-x64-0.9.3.zip"}
-  else if(/Linux/i.test(p)){a.textContent="下载 Linux 版";a.href="/dl/easycc-linux-x86_64-0.9.3.tar.gz"}
+  if(/Win/i.test(p)){a.textContent="下载 Windows 版";a.href="/releases/easycc-windows-x64-0.10.0.zip"}
+  else if(/Linux/i.test(p)){a.textContent="下载 Linux 版";a.href="/releases/easycc-linux-x86_64-0.10.0.tar.gz"}
   else if(/Mac/i.test(p)){a.textContent="下载 macOS 版"}
 })();
 // 用法目录：滚到哪一节，哪一节亮

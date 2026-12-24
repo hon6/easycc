@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1200" width="1920" height="1200">
+<defs>
+ <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#3778ae"/><stop offset=".62" stop-color="#90d1dd"/><stop offset="1" stop-color="#ffe3b7"/></linearGradient>
+ <linearGradient id="lake" x2="0" y2="1"><stop stop-color="#8bd3cf"/><stop offset=".52" stop-color="#317c99"/><stop offset="1" stop-color="#12385a"/></linearGradient>
+ <path id="mount" d="M0 438L244 516L412 477L631 577L919 451L1252 656L1470 521L1742 488L1920 340V800H0Z"/>
+</defs>
+<path fill="url(#sky)" d="M0 0H1920V800H0Z"/>
+<circle cx="1280" cy="435" r="102" fill="#fff9d8"/>
+<use href="#mount" fill="#799eae"/>
+<path fill="#568498" d="M0 480L276 603L548 565L810 677L946 654L1210 760L1500 660L1920 506V800H0Z"/>
+<path fill="url(#lake)" d="M0 774H1920V1200H0Z"/>
+<path fill="#2c6178" d="M0 550Q277 676 433 690L814 780L0 810ZM1920 527L1554 725L1241 778L1920 840Z"/>
+<path fill="#173e57" d="M0 661L223 727L413 802L648 835L0 887ZM1920 691L1709 792L1443 854L1920 927Z"/>
+<path stroke="#ffe8b6" stroke-width="3" opacity=".58" d="M1131 794h230m-121 14h156m-215 13h119m-87 22h149m-100 17h82m-132 30h91m-122 40h93"/>
+</svg>

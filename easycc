@@ -1,6 +1,6 @@
 #!/bin/bash
-# easycc —— 跑「只能经 mihomo + 指定代理出网」的 Claude Code 环境
-# 通用：Docker / Podman / OrbStack / Apple container 都能用；兼容 macOS 自带 bash 3.2
+# easycc —— 跑「独立网卡」的 Claude Code 环境
+# 通用：Docker / Podman / easyCC 虚拟机；兼容 macOS 自带 bash 3.2
 set -euo pipefail
 
 IMAGE="easycc:latest"
@@ -27,17 +27,17 @@ usage() {
   build [--arch amd64|arm64] [--no-cache]
                     构建镜像。默认 amd64（带 Kiteline；Apple 芯片上经 Rosetta 运行）；
                     arm64 原生更快，但没有 Kiteline（官方 Linux 版只有 x86_64）
-  create <名字> --dir <项目目录> --proxy <socks5://用户:密码@主机:端口>
+  create <名字> --dir <项目目录> --proxy <socks5://用户:密码@主机:端口|offline>
          [--root <项目根目录>]  容器能看到、管理后台能切换的范围（默认 = 项目目录的上一级；
                                 上一级是主目录或 / 时只挂项目目录本身）
          [--expect-ip IP] [--tz Asia/Tokyo] [--lang "ja-JP, ja"] [--cpus 4] [--memory 4G]
-         [--screen 1600x1000] [--browser firefox|chrome] [--allow-direct 192.168.1.0/24] [--no-autostart-browser]
+         [--screen 1600x1000] [--browser firefox|chrome] [--no-autostart-browser]
          [--admin-port 7681] [--port 6080] [--ssh-port 2222]
                     创建实例（一个实例 = 一个代理出口 + 一个项目目录）
   start <名字>      启动（每次按最新配置重建容器；登录状态等数据在挂载目录里不丢）
   stop | restart <名字>
   project <名字> [目录]   切换项目；不写目录时 Mac 上弹出选择窗口。根目录外的目录会改挂载并重启容器
-  admin <名字>      打开管理后台：使用引导、出口 IP、代理实测、环境检查、Kiteline 配对、一键重置
+  admin <名字>      打开管理后台：使用引导、出口 IP、环境检查、Kiteline 配对、一键重置
   claude <名字> [参数...]   在容器里运行 claude（在 tmux 里，Kiteline 能从手机接管）
   shell <名字>      进容器（dev 用户，项目目录）
   root <名字>       以 root 进容器（root 同样受防火墙约束）
@@ -49,13 +49,13 @@ usage() {
   ssh <名字> [ssh参数...]   SSH 登录容器（主机名 easycc-<名字>，Remote-SSH 里直接选它）
   code <名字>       用 VS Code / Cursor 的 Remote-SSH 打开容器里的 /workspace
   status <名字>     出口 IP、时区、封锁情况
-  vm start|stop|status   easyCC 虚拟机（macOS 26 以前的系统用它跑环境）
+  vm start|stop|status   easyCC 虚拟机（Mac用它跑环境）
   logs <名字> [-f]  启动日志
   config <名字>     编辑实例配置（改完 restart 生效）
   list              列出所有实例
   rm <名字> [--purge]   删除容器；--purge 连同浏览器、Claude 登录、Kiteline 配对等数据一起删
 
-运行时：自动选 Apple container → Docker → Podman，可用环境变量 EASYCC_RUNTIME=docker|podman|container 指定。
+运行时：自动选 easyCC 虚拟机 → Docker → Podman，可用环境变量 EASYCC_RUNTIME=docker|podman|vm 指定。
 EOF
 }
 
@@ -78,6 +78,7 @@ use_app_runtime() {
   return 1
 }
 [ "$(uname -s)" = Darwin ] && use_app_runtime || true
+[ -z "${EASYCC_VM_DIR:-}" ] || APP_VM="$EASYCC_VM_DIR"
 
 # macOS 26 + Apple 芯片：Apple container；更早的 macOS（12–25）或 Intel：App 自带的虚拟机（Alpine + Docker）
 mac_major() { sw_vers -productVersion 2>/dev/null | cut -d. -f1; }
@@ -85,21 +86,24 @@ apple_container_ok() { [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] &
 VM=0; VMDIR="$BASE/vm"
 pick_runtime() {
   if [ -n "${EASYCC_RUNTIME:-}" ] && [ "$EASYCC_RUNTIME" != auto ]; then RT="$EASYCC_RUNTIME"
-  elif apple_container_ok; then RT=container
   elif [ "$(uname -s)" = Darwin ] && [ -n "$APP_VM" ]; then RT=vm
   elif command -v docker >/dev/null; then RT=docker
   elif command -v podman >/dev/null; then RT=podman
   else die "没找到容器运行时：装 Docker（Docker Desktop / OrbStack）、Podman，或用 easyCC.app（自带运行时）"; fi
   if [ "$RT" = vm ]; then
     [ -n "$APP_VM" ] || die "没找到 easyCC 自带的虚拟机（请用 easyCC.app）"
-    VM=1; RT=docker; export DOCKER_HOST="unix://$VMDIR/docker.sock"
+    VM=1; RT=docker; unset DOCKER_CONTEXT; export DOCKER_HOST="unix://$VMDIR/docker.sock"
   fi
   command -v "$RT" >/dev/null || die "找不到 $RT 命令"
 }
 RT=""
 vm_running() { [ -S "$VMDIR/docker.sock" ] && docker version >/dev/null 2>&1; }
 vm_start() {
-  vm_running && return 0
+  grep -q '^isolated=1 ' "$APP_VM/VERSION" || die "需要新版 easyCC 虚拟机系统"
+  if vm_running; then
+    [ -s "$VMDIR/isolated" ] && cmp -s "$VMDIR/isolated" "$VMDIR/vm.pid" || die "请先执行 easycc vm stop，停止旧版虚拟机"
+    return
+  fi
   mkdir -p "$VMDIR"
   say "启动 easyCC 虚拟机（第一次约 10 秒）"
   nohup "$APP_VM/easycc-vm" run --dir "$VMDIR" --kernel "$APP_VM/kernel" --initrd "$APP_VM/initramfs.gz" --rootfs "$APP_VM/rootfs.img.gz" \
@@ -107,13 +111,6 @@ vm_start() {
   local i; for i in $(seq 1 90); do vm_running && return 0; sleep 1; done
   tail -5 "$VMDIR/vm.log" >&2; die "虚拟机没启动起来，日志：$VMDIR/vm.log"
 }
-# 虚拟机里 Docker 发布的端口只在虚拟机的 127.0.0.1 上：把所有环境的固定端口列给 easycc-vm，由它从 Mac 本机转进去
-vm_sync_ports() {
-  [ "$VM" = 1 ] || return 0
-  local f; { for f in "$BASE"/*/meta.env; do [ -f "$f" ] && grep -E '^(PORT|SSH_PORT|ADMIN_PORT|TUNNEL_PORT)=' "$f" | cut -d= -f2; done; } | sort -un > "$VMDIR/ports.tmp" && mv "$VMDIR/ports.tmp" "$VMDIR/ports"
-}
-vm_gateway() { sed -n 's/.*"gateway":"\([0-9.]*\)".*/\1/p' "$VMDIR/guest.json" 2>/dev/null; }
-vm_ip() { sed -n 's/.*"ip":"\([0-9.]*\)".*/\1/p' "$VMDIR/guest.json" 2>/dev/null; }
 need_rt() {
   [ -n "$RT" ] || pick_runtime
   case "$RT" in
@@ -128,7 +125,7 @@ need_rt() {
           container system start
         fi
       fi ;;
-    *) if [ "$VM" = 1 ]; then vm_start; vm_sync_ports
+    *) if [ "$VM" = 1 ]; then vm_start
        else "$RT" info >/dev/null 2>&1 || die "$RT 没在运行（先打开 Docker Desktop / OrbStack，或启动 docker 服务）"; fi ;;
   esac
 }
@@ -212,6 +209,36 @@ ensure_base() {
   "$RT" image inspect "$tag" >/dev/null 2>&1 || die "载入底包后找不到 $tag"
 }
 
+load_offline_image() {
+  local file="$BASE/_cache/base-amd64-0.10.0.tar.gz" py="${EASYCC_PYTHON:-python3}"
+  local sum="60b3262d9626ac4ba1706130c42bfc84ad5c1ec43e0ad6022419926315e97b5b"
+  mkdir -p "$BASE/_cache"
+  say "准备 amd64 环境底包（803 MiB，宿主机下载并校验）"
+  "$py" -I -B - "$file" "$sum" <<'PYTHON'
+import hashlib, sys, urllib.request, os
+from pathlib import Path
+path, checksum = Path(sys.argv[1]), sys.argv[2]
+def valid(p):
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for c in iter(lambda: f.read(1048576), b""):
+            h.update(c)
+    return h.hexdigest() == checksum
+if not path.is_file() or not valid(path):
+    tmp = path.with_suffix(".part.%d" % os.getpid())
+    try:
+        with urllib.request.urlopen("https://easycc.betac.cn/releases/" + path.name, timeout=90) as r, tmp.open("wb") as f:
+            for c in iter(lambda: r.read(1048576), b""):
+                f.write(c)
+        if not valid(tmp):
+            sys.exit("环境底包校验失败")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+PYTHON
+  "$RT" import --platform linux/amd64 --change 'ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 DISPLAY=:1' --change 'WORKDIR /projects' "$file" "$IMAGE"
+}
+
 cmd_build() {
   local extra=() py apt node base_args=()
   while [ $# -gt 0 ]; do
@@ -222,6 +249,7 @@ cmd_build() {
   done
   case "$ARCH" in amd64|arm64) ;; *) die "--arch 只能是 amd64 或 arm64" ;; esac
   need_rt; check_rosetta
+  if [ "$VM" = 1 ] || [ "${EASYCC_WSL:-}" = 1 ]; then load_offline_image; return; fi
   echo "ARCH=$ARCH" > "$BASE/settings.env"
   py="${EASYCC_PYTHON:-$(command -v python3 || true)}"
   if [ -n "$py" ] && [ -f "$ROOT/tools/base-image.py" ] && [ -z "${EASYCC_BASE_IMAGE:-}" ]; then
@@ -261,14 +289,15 @@ cmd_create() {
       --memory) mem="$2"; shift 2 ;;
       --screen) screen="$2"; shift 2 ;;
       --browser) browser="$2"; shift 2; case "$browser" in firefox|chrome) ;; *) die "--browser 只能是 firefox 或 chrome" ;; esac ;;
-      --allow-direct) allow="$2"; shift 2 ;;
+
       --no-autostart-browser) autob=0; shift ;;
       *) die "未知参数 $1" ;;
     esac
   done
   [ -n "$dir" ] || die "缺少 --dir 项目目录"
+  [[ "$proxy" != *"'"* && "$proxy" != *$'\n'* ]] || die "请对代理地址中的特殊字符进行 URL 编码"
   [ -n "$proxy" ] || die "缺少 --proxy，例如 socks5://user:pass@1.2.3.4:1080"
-  case "$proxy" in socks5://*|socks5h://*|http://*) ;; *) die "--proxy 需以 socks5:// 或 http:// 开头" ;; esac
+  case "$proxy" in offline|socks5://*|socks5h://*|http://*) ;; *) die "--proxy 需要 SOCKS5、HTTP 地址或 offline" ;; esac
   mkdir -p "$dir"; dir="$(cd "$dir" && pwd)"
   root="$(pick_root "$dir" "$root")" || exit 1
   local d; d="$(inst_dir "$name")"
@@ -286,7 +315,7 @@ CPUS=$cpus
 MEMORY=$mem
 EOF
   {
-    echo "# easycc 实例 $name 的容器内配置（改完 easycc restart $name 生效）"
+    echo "# easycc 实例 $name 的宿主机配置（改完 easycc restart $name 生效）"
     echo "PROXY_URL='$proxy'"
     echo "# 当前项目（相对项目根目录）；管理后台和 easycc project 会改它"
     echo "PROJECT='$(rel_of "$root" "$dir")'"
@@ -305,8 +334,7 @@ EOF
     echo "FP_SEED=$(hex_seed)"
     echo "# 环境浏览器：firefox / chrome（Chrome 只有 amd64 镜像带；改完重启浏览器生效）"
     echo "BROWSER=$browser"
-    echo "# 允许直连的网段（逗号分隔，例如本机局域网服务）；留空 = 全部封锁"
-    echo "ALLOW_DIRECT_CIDRS='$allow'"
+    echo "SOCKS_UDP=0"
     echo "CHECK_INTERVAL=300"
   } > "$d/conf/config.env"
   chmod 600 "$d/conf/config.env"
@@ -379,10 +407,14 @@ ensure_seed() {   # 老环境没有种子：补一个写进配置
 }
 
 cmd_start() {
-  local name="${1:-}"; [ -n "$name" ] || die "缺少实例名"
+  local name="${1:-}"; [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "实例名无效"
   rm -f "$(inst_dir "$name")/sleeping"
   need_rt; ensure_seed "$name"; load "$name"; upgrade_meta "$name"
-  image_exists || cmd_build
+  [ "$RT" != container ] || die "独立网卡需要 easyCC 虚拟机，请在设置中选择 easyCC 虚拟机"
+  if ! image_exists; then
+    if [ "$VM" = 1 ] || [ "${EASYCC_WSL:-}" = 1 ]; then ARCH=amd64; check_rosetta; load_offline_image
+    else cmd_build; fi
+  fi
   # 设置里改了架构但还没重新构建镜像时，按镜像实际的架构启动，否则运行时直接报「镜像不支持该架构」
   local ia; ia="$(image_archs)"
   if [ -n "$ia" ] && ! printf '%s\n' "$ia" | grep -qx "$ARCH"; then
@@ -395,31 +427,34 @@ cmd_start() {
   local d; d="$(inst_dir "$name")"
   setup_ssh "$name"
   stop_portfwd "$name"
-  local args=(run -d --name "$(cname "$name")" --cap-add NET_ADMIN --cap-add NET_RAW
-    -v "$ROOT_DIR:/projects" -v "$d/home:/home/dev" -v "$d/conf:/etc/cbox"
-    $(dns_flags)
-    -e "INSTANCE=$name" -e "HOST_ROOT=$ROOT_DIR" -e "HOST_RELAY_PORT=$((TUNNEL_PORT + 100))" -e "HOST_VNC_PORT=$PORT" -e "HOST_SSH_PORT=$SSH_PORT" -e "CBOX_RUNTIME=$RT")
-  if [ "$RT" = container ]; then
-    container run --help 2>&1 | grep -q -- '--cap-add' || die "当前 Apple container 版本不支持 --cap-add，请升级"
-    # 不用 -p：macOS「本地网络」权限会让运行时的端口转发报 No route to host。改用 vsock 发布 unix 套接字，再由本机小程序转成端口
-    mkdir -p "$d/sock"; rm -f "$d/sock/"*.sock
-    args+=(--publish-socket "$d/sock/admin.sock:/run/cbox/sock/admin.sock" --publish-socket "$d/sock/vnc.sock:/run/cbox/sock/vnc.sock"
-           --publish-socket "$d/sock/ssh.sock:/run/cbox/sock/ssh.sock" --publish-socket "$d/sock/tunnel.sock:/run/cbox/sock/tunnel.sock")
-    args+=(--arch "$ARCH" -c "$CPUS" -m "$MEMORY")
-    [ ${#seed} -ge 18 ] && args+=(--network "default,mac=$(persona_mac "$seed")")
-    args+=(--cap-add CAP_SYS_ADMIN)   # 只给 cbox-init 改主机名用（不能从外面指定），它改完马上从能力集里去掉
-    container run --help 2>&1 | grep -q -- '--shm-size' && args+=(--shm-size 1G)
-  else
-    args+=(-p "127.0.0.1:$ADMIN_PORT:7681" -p "127.0.0.1:$PORT:6080" -p "127.0.0.1:$SSH_PORT:22" -p "127.0.0.1:$TUNNEL_PORT:7682")
-    if [ "$VM" = 1 ]; then args+=(--add-host "host.docker.internal:$(vm_gateway)")   # 虚拟机的网关就是 Mac
-    elif [ "$RT" = docker ]; then args+=(--add-host "host.docker.internal:host-gateway")   # Podman 自己会加 host.containers.internal
-    fi
-    [ ${#seed} -ge 18 ] && args+=(--mac-address "$(persona_mac "$seed")")
-    args+=(--platform "linux/$ARCH" --cpus "$CPUS" -m "$MEMORY" --shm-size 1g --hostname "$(persona_host "${seed:-$(printf %s "$name" | md5sum | cut -c1-32)}")"
-      --sysctl net.ipv6.conf.all.disable_ipv6=1)
+  local py="${EASYCC_PYTHON:-python3}" ident proj="$ROOT_DIR" home="$d/home" guest="$d/guest" sock="$d/sock"
+  ident="$("$py" -I -B "$ROOT/manager/cbox_nic.py" "$d" "$ROOT_DIR" "$VM")" || die "网卡配置失败"
+  if [ "$VM" = 1 ]; then
+    proj="/mnt/easycc/$ident-projects"; home="/mnt/easycc/$ident-home"
+    guest="/mnt/easycc/$ident-conf"; sock="/run/easycc/$ident"
   fi
+  # 旧环境镜像离线更新。不给构建进程或工作环境任何默认网络。
+  local tag="easycc:nic-$ARCH"
+  local builder=(env)
+  if [ "$VM" = 1 ] || [ "${EASYCC_WSL:-}" = 1 ]; then builder=(env DOCKER_BUILDKIT=0); fi
+  "${builder[@]}" "$RT" build --network none --platform "linux/$ARCH" -t "$tag" -f "$ROOT/image/Dockerfile.nic" "$ROOT/image" >/dev/null
+  if [ "${EASYCC_WSL:-}" = 1 ]; then
+    sock="/run/easycc/$name"; mkdir -p "$sock"; chmod 700 "$sock"
+  fi
+  local args=(run -d --name "$(cname "$name")" --network none --device /dev/net/tun --cap-add NET_ADMIN --cap-drop NET_RAW
+    -v "$proj:/projects" -v "$home:/home/dev" -v "$guest:/etc/cbox" -v "$sock:/run/private/sock"
+    -e "NIC_MAC=$(persona_mac "$seed")" -e "INSTANCE=$name" -e "HOST_ROOT=$ROOT_DIR" -e "HOST_VNC_PORT=$PORT" -e "HOST_SSH_PORT=$SSH_PORT" -e "CBOX_RUNTIME=$RT"
+    --platform "linux/$ARCH" --cpus "$CPUS" -m "$MEMORY" --shm-size 1g --hostname "$(persona_host "$seed")"
+    --sysctl net.ipv6.conf.all.disable_ipv6=1)
   say "用 $RT 启动 $(cname "$name")"
-  "$RT" "${args[@]}" "$IMAGE" >/dev/null
+  # Do not let Docker inject proxies from ~/.docker/config.json.
+  if [ "$RT" = docker ]; then
+    mkdir -p "$BASE/_docker"
+    DOCKER_CONFIG="$BASE/_docker" docker "${args[@]}" "$tag" >/dev/null
+  else
+    "$RT" "${args[@]}" --http-proxy=false "$tag" >/dev/null
+  fi
+  start_portfwd "$name"
   say "等待网络自检…"
   local i st=""
   for i in $(seq 1 300); do
@@ -432,10 +467,11 @@ cmd_start() {
     sleep 1
   done
   [ "$st" = running ] || die "等待超时，查看：easycc logs $name"
-  start_portfwd "$name"
   "$RT" exec "$(cname "$name")" cat /run/cbox/status.env | sed 's/^/   /'
   local gate; gate="$("$RT" exec "$(cname "$name")" /usr/local/sbin/cbox-firewall gate status 2>/dev/null || true)"
-  if [ "$gate" != open ]; then
+  if [ "${PROXY_URL:-}" = offline ]; then
+    say "网卡离线，仅可使用本地服务"
+  elif [ "$gate" != open ]; then
     warn "联网检查没通过，外网先关着（终端、文件照常可用，后台会自动重试）：$("$RT" exec "$(cname "$name")" jq -r '.reason // empty' /run/cbox/gate.json 2>/dev/null)"
   fi
   say "管理后台：easycc admin $name   （$(admin_url)）"
@@ -447,24 +483,40 @@ cmd_start() {
 start_portfwd() {
   local name="$1" d py; d="$(inst_dir "$name")"
   py="${EASYCC_PYTHON:-$(command -v python3 || true)}"
-  [ -n "$py" ] || { say "没有 python3：端口自动转发不可用"; return; }
+  [ -n "$py" ] || die "网卡服务需要 Python 3"
   stop_portfwd "$name"
-  local fwd=(--pidfile "$d/portfwd.pid" --state "$d/ports.json" --token "$ADMIN_TOKEN" --ports-file "$d/conf/config.env" --relay-port "$((TUNNEL_PORT + 100))")
-  if [ "$RT" = container ]; then
-    fwd+=(--tunnel "unix:$d/sock/tunnel.sock"
-          "127.0.0.1:$ADMIN_PORT=$d/sock/admin.sock" "127.0.0.1:$PORT=$d/sock/vnc.sock" "127.0.0.1:$SSH_PORT=$d/sock/ssh.sock")
-  else
-    fwd+=(--tunnel "tcp:127.0.0.1:$TUNNEL_PORT")
-    [ "$VM" = 1 ] && fwd+=(--relay-bind "$(vm_gateway)" --relay-peer "$(vm_ip)")
+  local pre="$d/sock/" suffix=".sock" id gw="$ROOT/../bin/easycc-gateway"
+  if [ "$VM" = 1 ]; then
+    id="$("$py" -I -B -c 'import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$name")"
+    pre="$VMDIR/$id-"; suffix=""
   fi
+  if [ "${EASYCC_WSL:-}" = 1 ]; then pre="/run/easycc/$name/"; gw=/usr/local/bin/easycc-gateway; fi
+  if [ ! -x "$gw" ]; then
+    local machine="$(uname -m)" os="$(uname -s | tr A-Z a-z)"
+    case "$machine" in x86_64) machine=amd64 ;; aarch64) machine=arm64 ;; esac
+    gw="$ROOT/dist/bin/$os-$machine"
+  fi
+  [ -x "$gw" ] || die "缺少网卡程序，请运行 tools/build-gateway.sh"
+  local fwd=(--pidfile "$d/portfwd.pid" --state "$d/ports.json" --token "$ADMIN_TOKEN" --ports-file "$d/conf/config.env"
+    --gateway "$gw" --mac "$(persona_mac "$FP_SEED")" --nic "${pre}nic$suffix" --tunnel "unix:${pre}tunnel$suffix"
+    "127.0.0.1:$ADMIN_PORT=${pre}admin$suffix" "127.0.0.1:$PORT=${pre}vnc$suffix" "127.0.0.1:$SSH_PORT=${pre}ssh$suffix")
   # 端口映射默认只转用户在「端口」里添加的；FORWARD_LOCALHOST=1 时检测到的端口也自动转
   [ "${FORWARD_LOCALHOST:-0}" = 1 ] && fwd+=(--auto)
-  nohup "$py" "$ROOT/manager/cbox_portfwd.py" "${fwd[@]}" >"$d/portfwd.log" 2>&1 </dev/null &
+  nohup "$py" -I -B "$ROOT/manager/cbox_portfwd.py" "${fwd[@]}" >"$d/portfwd.log" 2>&1 </dev/null &
+  local pid=$!
   sleep 0.5
+  kill -0 "$pid" 2>/dev/null || die "网卡启动失败，查看 $d/portfwd.log"
 }
 stop_portfwd() {
   local f; f="$(inst_dir "$1")/portfwd.pid"
-  [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; rm -f "$f"
+  if [ -f "$f" ]; then
+    local pid; pid="$(cat "$f")"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && ps -p "$pid" -o command= | grep -q "cbox_portfwd.py"; then
+      kill "$pid" 2>/dev/null || true
+      local i; for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+    fi
+    rm -f "$f"
+  fi
 }
 
 # 唤醒空闲休眠的环境（SSH / VS Code 连接时由 ssh_config 的 Match exec 调用）：没休眠就什么都不做。
@@ -484,7 +536,14 @@ cmd_wake() {
   fi
 }
 
-cmd_stop() { need_rt; load "$1"; stop_portfwd "$1"; running "$1" && "$RT" stop "$(cname "$1")" >/dev/null; say "已停止 $1"; }
+cmd_stop() { need_rt; load "$1"; stop_portfwd "$1"; running "$1" && "$RT" stop "$(cname "$1")" >/dev/null; if [ "$VM" = 1 ]; then
+    local i id
+    id="$("${EASYCC_PYTHON:-python3}" -I -B -c 'import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$1")"
+    rm -f "$VMDIR/shares/$1.json"
+    for i in $(seq 1 40); do [ -S "$VMDIR/$id-nic" ] || break; sleep .1; done
+  fi
+  say "已停止 $1"
+}
 
 as_dev() {
   local name="$1"; shift
@@ -504,9 +563,9 @@ cmd_vm() {
   [ -n "$RT" ] || pick_runtime
   [ "$VM" = 1 ] || die "当前运行时不是 easyCC 虚拟机（${RT}）"
   case "${1:-status}" in
-    start) vm_start; vm_sync_ports; say "虚拟机已运行：$(vm_ip)" ;;
+    start) vm_start; say "虚拟机已运行：独立网卡" ;;
     stop) "$APP_VM/easycc-vm" stop --dir "$VMDIR" ;;
-    status) if vm_running; then echo "运行中 · IP $(vm_ip) · $(docker info --format '{{.NCPU}} 核 / {{.MemTotal}} 字节内存' 2>/dev/null)"; else echo "未运行"; fi ;;
+    status) if vm_running; then echo "运行中 · IP 独立网卡 · $(docker info --format '{{.NCPU}} 核 / {{.MemTotal}} 字节内存' 2>/dev/null)"; else echo "未运行"; fi ;;
     *) die "用法：easycc vm start|stop|status" ;;
   esac
 }
@@ -542,7 +601,7 @@ cmd_ports() {
     say "已$([ "$act" = add ] && echo 添加 || echo 停止转发) ${spec}，几秒内生效"; sleep 3
   fi
   [ -f "$f" ] || die "端口转发没在运行（环境没启动，或电脑上没有 python3）"
-  python3 -c '
+  python3 -B -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 if not d.get("ok"):
@@ -620,12 +679,12 @@ cmd_ui() {
   if [ -f "$BASE/manager.url" ]; then
     local url port; url="$(cat "$BASE/manager.url")"; port="${url#http://127.0.0.1:}"; port="${port%%/*}"
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-      python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import cbox_manager as m; m.open_window(sys.argv[2])' "$ROOT/manager" "$url"
+      python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import cbox_manager as m; m.open_window(sys.argv[2])' "$ROOT/manager" "$url"
       say "客户端已在运行：$url"; return
     fi
   fi
   say "启动客户端（关掉这个终端窗口或按 Ctrl+C 退出）"
-  exec python3 "$ROOT/manager/cbox_manager.py" "$@"
+  exec python3 -B "$ROOT/manager/cbox_manager.py" "$@"
 }
 
 cmd_config() { load "$1"; "${EDITOR:-nano}" "$(inst_dir "$1")/conf/config.env"; say "改完执行 easycc restart $1 生效"; }
@@ -645,10 +704,11 @@ cmd_list() {
 }
 
 cmd_rm() {
-  local name="${1:-}" purge="${2:-}"; [ -n "$name" ] || die "缺少实例名"
+  local name="${1:-}" purge="${2:-}"; [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "实例名无效"
   need_rt
   stop_portfwd "$name"
   exists "$name" && "$RT" rm -f "$(cname "$name")" >/dev/null
+  rm -f "$VMDIR/shares/$name.json"
   if [ "$purge" = --purge ]; then
     rm -rf "$(inst_dir "$name")"; write_ssh_config; say "已删除实例 $name 及其数据（项目目录未动）"
   else

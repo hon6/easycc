@@ -1,0 +1,9 @@
+# 将已载入的旧版环境离线升级，构建过程中也没有网络。
+FROM easycc:latest
+COPY rootfs/ /
+RUN rm -f /usr/local/bin/mihomo /usr/local/sbin/cbox-mihomo /usr/local/sbin/cbox-hostaccess /usr/local/lib/cbox/probe.py \
+ && rm -rf /etc/mihomo /usr/local/lib/cbox/__pycache__ \
+ && if id mihomo >/dev/null 2>&1; then userdel mihomo; fi \
+ && for f in /etc/passwd- /etc/group- /etc/gshadow- /etc/shadow-; do if [ -f "$f" ]; then sed -i '/^mihomo:/d' "$f"; fi; done \
+ && chmod 755 /usr/local/sbin/* /usr/local/bin/cbox-* /usr/local/bin/easycc-env
+ENTRYPOINT ["/usr/local/sbin/cbox-init"]

@@ -30,11 +30,15 @@ say "easycc 和客户端"
 cp "$HERE/easycc" "$HERE/VERSION" "$D/app/"
 cp -R "$HERE/manager" "$D/app/manager"
 rm -rf "$D/app/manager/macos" "$D/app/manager/__pycache__"
-cp -R "$HERE/image" "$D/app/image"; rm -rf "$D/app/image/vendor"/*   # 不带任何大文件：系统、软件、mihomo 都在构建时从国内镜像站下载
+cp -R "$HERE/image" "$D/app/image"; rm -rf "$D/app/image/vendor"/*   # 不带任何大文件：系统、软件 都在构建时从国内镜像站下载
+find "$D/app" -type d -name __pycache__ -prune -exec rm -rf {} +
+cp "$HERE/THIRD_PARTY_NOTICES" "$D/app/"
 mkdir -p "$D/app/tools"; cp "$HERE/tools/oci-fetch.py" "$HERE/tools/oci-to-docker.py" "$HERE/tools/base-image.py" "$D/app/tools/"
 cp "$HERE/manager/linux/easycc-shell.py" "$D/"
 cp "$HERE/manager/macos/icon.svg" "$D/easycc.svg"
 
+case "$ARCH" in x86_64) GOARCH=amd64 ;; aarch64) GOARCH=arm64 ;; *) exit 2 ;; esac
+cp "$HERE/dist/bin/linux-$GOARCH" "$D/bin/easycc-gateway"
 say "启动器"
 cat > "$D/bin/easycc-server" <<'LAUNCH'
 #!/bin/bash

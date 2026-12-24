@@ -13,13 +13,13 @@ cbox_clear_locks() {
   return 0
 }
 
-# 启动 Chrome：英文界面；代理、WebRTC、语言、定位等由策略 /etc/opt/chrome/policies/managed/easycc.json 锁定；时区跟 TZ
+# 启动 Chrome：跟随地区；WebRTC、语言、定位等由策略 /etc/opt/chrome/policies/managed/easycc.json 锁定；时区跟 TZ
 cbox_chrome() {
   local dir="$HOME/.config/google-chrome" fl
-  fl=(--lang=en-US --no-first-run --no-default-browser-check --password-store=basic --disable-dev-shm-usage
+  fl=(--lang="${CBOX_LANG:-en-US}" --no-first-run --no-default-browser-check --password-store=basic --disable-dev-shm-usage
       --start-maximized --user-data-dir="$dir")
   # 被关掉 / 重启过的不算崩溃：不弹「恢复页面」，按策略直接恢复上次的标签页
   [ -f "$dir/Default/Preferences" ] && sed -i 's/"exit_type":"Crashed"/"exit_type":"Normal"/; s/"exited_cleanly":false/"exited_cleanly":true/' "$dir/Default/Preferences"
   [ -f "$HOME/.cache/easycc-chrome-nosandbox" ] && fl+=(--no-sandbox --test-type)
-  LANGUAGE=en_US:en LANG=en_US.UTF-8 google-chrome "${fl[@]}" "$@"
+  google-chrome "${fl[@]}" "$@"
 }

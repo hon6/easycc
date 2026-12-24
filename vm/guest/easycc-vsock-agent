@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """easyCC 虚拟机里的宿主机通信代理（vsock）。Mac 上的 easycc-vm 每个连接先发一行命令：
   DOCKER            → 转到 /var/run/docker.sock（Mac 上的 docker 命令经它操作虚拟机里的 Docker）
-  TCP <端口>         → 转到虚拟机 127.0.0.1:<端口>
+  SOCK <ID> <服务>  → 环境独立的本地套接字
   POWEROFF          → 停掉所有容器后关机
 vsock 只有宿主机能连，不对外开放。"""
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -56,10 +57,9 @@ def handle(c):
         if cmd[:1] == ["DOCKER"]:
             t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             t.connect("/var/run/docker.sock")
-        elif cmd[:1] == ["TCP"] and len(cmd) == 2 and cmd[1].isdigit():
-            t = socket.create_connection(("127.0.0.1", int(cmd[1])), 10)
-            t.settimeout(None)
-            t.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        elif len(cmd) == 3 and cmd[0] == "SOCK" and re.fullmatch("[a-f0-9]{16}", cmd[1]) and cmd[2] in ("admin", "vnc", "ssh", "tunnel", "nic"):
+            t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            t.connect("/run/easycc/%s/%s.sock" % tuple(cmd[1:]))
         elif cmd[:1] == ["POWEROFF"]:
             try:                      # 对方可能已经断开，回复失败也要关机
                 c.sendall(b"OK\n")

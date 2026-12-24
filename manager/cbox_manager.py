@@ -156,6 +156,8 @@ def write_json(path, data):
 def settings():
     s = read_json(os.path.join(BASE, "manager.json"), {})
     s.setdefault("runtime", "auto")
+    if s["runtime"] == "container":
+        s["runtime"] = "auto"
     s.setdefault("arch", read_env(os.path.join(BASE, "settings.env")).get("ARCH", "amd64"))
     if not s.get("token"):
         s["token"] = secrets.token_urlsafe(24)
@@ -200,8 +202,6 @@ def runtime():
         return "vm" if app_vm() else ""
     if s != "auto":
         return s if shutil.which(s) else ""
-    if IS_MAC and platform.machine() == "arm64" and mac_major() >= 26 and shutil.which("container"):
-        return "container"
     if IS_MAC and app_vm():
         return "vm"
     for r in ("docker", "podman"):
@@ -214,6 +214,7 @@ def rt_bin(rt=None):
     """真正要执行的命令：vm 运行时用 App 自带的 docker 命令，连虚拟机的 docker.sock"""
     rt = rt or runtime()
     if rt == "vm":
+        os.environ.pop("DOCKER_CONTEXT", None)
         os.environ["DOCKER_HOST"] = "unix://" + os.path.join(VM_DIR, "docker.sock")
         b = os.path.join(APP_RES, "bin", "docker")
         return b if os.access(b, os.X_OK) else "docker"
@@ -246,7 +247,7 @@ def vm_ensure_image(job):
     if subprocess.run([rt_bin("vm"), "image", "inspect", "easycc:latest"], capture_output=True, timeout=30).returncode == 0:
         return True
     if not settings().get("imageURL"):
-        return True          # 没配下载地址：交给 easycc 在虚拟机里构建
+        return True  # CLI 载入校验过的离线底包
     _emit(job, "▸ 虚拟机里还没有环境镜像，先下载")
     return _pull_image(job) == 0
 
@@ -357,13 +358,18 @@ def env_info(name, running=None):
     p = parse_proxy(conf.get("PROXY_URL", ""))
     root = meta.get("ROOT_DIR") or meta.get("DIR", "")
     project = conf.get("PROJECT", "")
+    guest_cfg = os.path.join(d, "guest", "config.env")
+    if running and os.path.isfile(guest_cfg):
+        project = read_env(guest_cfg).get("PROJECT", project)
     job = active_job(name)
     return {
         "name": name, "kind": prof.get("kind", "dev"), "group": prof.get("group", ""), "note": prof.get("note", ""), "color": prof.get("color", ""),
         "createdAt": prof.get("createdAt") or int(os.path.getmtime(os.path.join(d, "meta.env"))),
         "lastOpened": prof.get("lastOpened", 0), "proxyId": prof.get("proxyId", ""),
         "proxy": {"type": p["type"], "host": p["host"], "port": p["port"], "user": p["user"], "hasPass": bool(p["pass"])},
-        "exit": prof.get("exit") or {},
+        "nativeDesktop": IS_MAC and runtime() == "vm",
+        "offline": conf.get("PROXY_URL") == "offline",
+        "exit": {} if conf.get("PROXY_URL") == "offline" else prof.get("exit") or {},
         "root": root, "project": project, "path": root.rstrip("/") + ("/" + project if project else ""),
         "pathShort": short_path(root.rstrip("/") + ("/" + project if project else "")),
         "ports": {"admin": meta.get("ADMIN_PORT", ""), "vnc": meta.get("PORT", ""), "ssh": meta.get("SSH_PORT", "")},
@@ -376,10 +382,11 @@ def env_info(name, running=None):
         "tabs": browser_tabs(name),
         "kiteline": _kl_cache.get(name) if running else None,
         "gate": _gate_cache.get(name) if running else None, "exitRule": conf.get("EXIT_RULE", "") or "country",
+        "relayId": prof.get("relayId", ""),
         "relay": re.sub(r"(//[^:/@]*:)[^@]*@", r"\1***@", conf.get("RELAY_URL", "")),
         "cloud": {"name": prof.get("cloudName", ""), "version": prof.get("cloudVersion", 0), "syncedAt": prof.get("cloudSyncedAt", 0)},
         "forwardLocalhost": conf.get("FORWARD_LOCALHOST", "0") == "1",
-        "hostAccess": conf.get("HOST_ACCESS", "0") == "1", "hostSsh": conf.get("HOST_SSH", "0") == "1",
+        "udp": conf.get("SOCKS_UDP") == "1", "hostAccess": False, "hostSsh": False,
         "forwards": [p for p in forwarded_ports(name, running) if p.get("host")] if running else [],
         "adminURL": ("http://127.0.0.1:%s/login?k=%s" % (meta.get("ADMIN_PORT"), conf.get("ADMIN_TOKEN", ""))) if meta.get("ADMIN_PORT") else "",
         "desktopURL": ("http://127.0.0.1:%s/easycc.html?name=%s&password=%s" % (meta.get("PORT"), quote(name), quote(conf.get("VNC_PASSWORD", "")))) if meta.get("PORT") else "",
@@ -406,6 +413,48 @@ def parse_forward_list(v):
         if a.isdigit() and 0 < int(a) < 65536:
             out[int(a)] = int(b) if b.isdigit() and 0 < int(b) < 65536 else int(a)
     return out
+
+
+def screen_sharing(name):
+    """Offer the local VNC display to the Mac viewer for a single session."""
+    if not IS_MAC or runtime() != "vm" or "easycc-" + name not in running_names()[0]:
+        return {"ok": False, "message": "请先启动 Mac 虚拟机里的环境"}
+    import select
+    conf = read_env(os.path.join(inst_dir(name), "conf", "config.env"))
+    ident = hashlib.sha256(name.encode()).hexdigest()[:16]
+    address = os.path.join(VM_DIR, ident + "-tunnel")
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    listener.listen(1)
+    listener.settimeout(60)
+
+    def serve():
+        try:
+            with listener:
+                front, _ = listener.accept()
+            with front, socket.socket(socket.AF_UNIX) as back:
+                back.settimeout(8)
+                back.connect(address)
+                back.sendall((conf["ADMIN_TOKEN"] + " DESKTOP\n").encode())
+                if _recv_exact(back, 3) != b"OK\n":
+                    return
+                back.settimeout(None)
+                while True:
+                    for src in select.select([front, back], [], [])[0]:
+                        data = src.recv(131072)
+                        if not data:
+                            return
+                        (back if src is front else front).sendall(data)
+        except (OSError, KeyError):
+            return
+
+    threading.Thread(target=serve, daemon=True).start()
+    result = subprocess.run(["/usr/bin/open", "-b", "com.apple.ScreenSharing", "vnc://127.0.0.1:%d" % port], timeout=10)
+    if result.returncode:
+        listener.close()
+        return {"ok": False, "message": "无法启动屏幕共享，请点显示器图标"}
+    return {"ok": True, "password": conf["VNC_PASSWORD"]}
 
 
 def ports_info(name):
@@ -731,84 +780,6 @@ def _cloud_loop():
 
 
 # ---------------- agent 安装加速 ----------------
-# 环境里点「安装」时，在用户目录写一个请求（~/.cache/easycc/pkg-requests/<id>.json）；这里由电脑本机从国内镜像下载
-# npm 程序包（含对应平台的二进制包），校验后放到 ~/.cache/easycc/pkgs/<id>/，环境里加进 npm 缓存再安装。
-# 只是电脑本机下载公开的软件包，环境自己的流量照样全部走代理。
-PKG_MIRROR = "https://registry.npmmirror.com"
-_pkg_busy = set()
-
-
-def _npm_json(name, ver="latest"):
-    import urllib.request
-    req = urllib.request.Request("%s/%s/%s" % (PKG_MIRROR, name, ver), headers={"User-Agent": "easyCC/" + VERSION, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read())
-
-
-def _pkg_fetch(home, aid, spec, arch):
-    import base64
-    import hashlib
-    import urllib.request
-    out = os.path.join(home, ".cache", "easycc", "pkgs", aid)
-    try:
-        shutil.rmtree(out, ignore_errors=True)
-        os.makedirs(out)
-        main = _npm_json(spec)
-        want = [(spec, main)]
-        plat = "linux-x64" if arch == "amd64" else "linux-arm64"
-        for dep, ver in (main.get("optionalDependencies") or {}).items():
-            if plat in dep and "musl" not in dep:
-                if ver.startswith("npm:"):          # 别名：npm:@openai/codex@0.167.0-linux-x64
-                    dep, _, ver = ver[4:].rpartition("@")
-                want.append((dep, _npm_json(dep, ver)))
-        for name, meta in want:
-            dist = meta["dist"]
-            url = dist["tarball"].replace("https://registry.npmjs.org", PKG_MIRROR)
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "easyCC/" + VERSION}), timeout=60) as r:
-                total, buf, last = int(r.headers.get("Content-Length") or 0), [], 0
-                for chunk in iter(lambda: r.read(1 << 18), b""):
-                    buf.append(chunk)
-                    if time.time() - last > 2:      # 进度给环境里的安装脚本看：有进度它就一直等
-                        got = sum(len(c) for c in buf)
-                        open(os.path.join(out, ".progress"), "w").write("%s %d %d" % (name, got, total))
-                        last = time.time()
-                data = b"".join(buf)
-            algo, _, b64 = (dist.get("integrity") or "").partition("-")
-            if algo in ("sha512", "sha256", "sha1") and base64.b64encode(hashlib.new(algo, data).digest()).decode() != b64:
-                raise ValueError("%s 校验不对" % name)
-            fn = os.path.join(out, "%s-%s.tgz" % (name.replace("@", "").replace("/", "-"), meta["version"]))
-            with open(fn, "wb") as f:
-                f.write(data)
-        open(os.path.join(out, ".done"), "w").write(str(int(time.time())))
-    except Exception as e:  # noqa: BLE001
-        os.makedirs(out, exist_ok=True)
-        open(os.path.join(out, ".error"), "w").write(str(e)[:200])
-    finally:
-        _pkg_busy.discard((home, aid))
-
-
-def _pkg_loop():
-    import glob
-    while True:
-        try:
-            for req in glob.glob(os.path.join(BASE, "*", "home", ".cache", "easycc", "pkg-requests", "*.json")):
-                home = req.split("/.cache/easycc/")[0]
-                aid = os.path.basename(req)[:-5]
-                if (home, aid) in _pkg_busy or os.path.exists(os.path.join(home, ".cache", "easycc", "pkgs", aid, ".done")):
-                    continue
-                try:
-                    spec = json.load(open(req)).get("npm", "")
-                except (OSError, ValueError):
-                    continue
-                if not re.fullmatch(r"(@[a-z0-9_.-]+/)?[a-z0-9_.-]+", spec or ""):
-                    continue
-                _pkg_busy.add((home, aid))
-                threading.Thread(target=_pkg_fetch, args=(home, aid, spec, settings().get("arch", "amd64")), daemon=True).start()
-        except Exception:  # noqa: BLE001
-            pass
-        time.sleep(2)
-
-
 # ---------------- Kiteline（经环境后台接口） ----------------
 _kl_cache = {}
 
@@ -1228,6 +1199,16 @@ def validate_env_body(b, creating):
             errs.append("选的代理已从代理库删除")
         else:
             px = lib[b["proxyId"]]
+            if px.get("relayId"):
+                try:
+                    b["relay"] = build_proxy(linked_proxy(px, lib)["relay"])
+                    b["relayId"] = px["relayId"]
+                except ValueError as exc:
+                    errs.append(str(exc))
+    if b.get("offline") is True:
+        if creating and b.get("kind", "dev") == "dev" and not str(b.get("dir", "")).strip():
+            errs.append("请选择项目目录")
+        return errs, {}
     if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", str(px.get("host", ""))):
         errs.append("代理地址要填 IP 或域名")
     try:
@@ -1243,14 +1224,23 @@ def validate_env_body(b, creating):
         errs.append("浏览器语言格式不对，例如 en-US, en")
     if b.get("memory") and not re.fullmatch(r"\d+[MG]", str(b["memory"])):
         errs.append("内存写成 4G 或 4096M")
+    if px.get("type", "socks5") not in ("http", "socks5"):
+        errs.append("仅支持 HTTP CONNECT 或 SOCKS5")
+    relay = str(b.get("relay", "")).strip()
+    if relay and not re.fullmatch(r"(?:(?:socks5h?|http)://)?(?:[a-zA-Z0-9._%+:~-]+@)?[a-zA-Z0-9.-]+:[0-9]{1,5}", relay.replace("***@", "x@")):
+        errs.append("中转代理地址格式不正确")
+    if b.get("udp") and (relay or px.get("type") == "http"):
+        errs.append("UDP 仅适用于单跳 SOCKS5")
     return errs, px
 
 
 def proxy_url_from(b, px, name=None):
     """表单没填密码时沿用原密码（编辑）"""
+    if b.get("offline") is True:
+        return "offline"
     if not px.get("pass") and name and not b.get("proxyId"):
         cur = parse_proxy(read_env(os.path.join(inst_dir(name), "conf", "config.env")).get("PROXY_URL", ""))
-        if cur["user"] == px.get("user", ""):
+        if cur["user"] == px.get("user", "") and cur["host"] == px.get("host") and str(cur["port"]) == str(px.get("port")):
             px = dict(px, **{"pass": cur["pass"]})
     return build_proxy(px)
 
@@ -1278,12 +1268,14 @@ def persona_reset(name):
 
 def create_env(b):
     hw = random_hw()
+    if b.get("offline") is True:
+        b = dict(b, proxyId="", relay="", udp=False)
     b = dict(b, screen=b.get("screen") or hw["screen"], cpus=b.get("cpus") or hw["cpus"])
     errs, px = validate_env_body(b, True)
     if errs:
         return {"ok": False, "message": "；".join(errs)}
     name = b["name"].strip()
-    kind = "browser" if b.get("kind") == "browser" else "dev"
+    kind = b["kind"] if b.get("kind") in ("desktop", "browser") else "dev"
     d = os.path.expanduser(host_path(b.get("dir", "")))
     if not d:
         # 浏览器环境不需要项目目录：给它一个独立的文件夹（下载的文件也在这），根目录就是它自己，互不可见
@@ -1300,7 +1292,13 @@ def create_env(b):
     p = subprocess.run(["bash"] + args, capture_output=True, text=True, env=cli_env(), timeout=30)
     if p.returncode != 0:
         return {"ok": False, "message": (p.stderr or p.stdout).strip().splitlines()[-1] if (p.stderr or p.stdout).strip() else "创建失败"}
-    save_profile(name, {"kind": kind, "group": b.get("group", "").strip(), "note": b.get("note", "").strip(), "proxyId": b.get("proxyId", ""),
+    relay = str(b.get("relay", "")).strip()
+    if relay and "://" not in relay:
+        relay = "socks5://" + relay
+    update_env(os.path.join(inst_dir(name), "conf", "config.env"),
+               {"HOME_DESKTOP": "1" if kind == "desktop" else "0", "RELAY_URL": relay, "SOCKS_UDP": "1" if b.get("udp") else "0", "EXIT_RULE": b.get("exitRule", "country"),
+                "FORWARD_LOCALHOST": "1" if b.get("forwardLocalhost") else "0"})
+    save_profile(name, {"kind": kind, "group": b.get("group", "").strip(), "note": b.get("note", "").strip(), "proxyId": b.get("proxyId", ""), "relayId": b.get("relayId", ""),
                         "createdAt": int(time.time())})
     if b.get("openUrl"):
         start_job("open-url", name, b["openUrl"])
@@ -1312,6 +1310,8 @@ def create_env(b):
 def edit_env(name, b):
     if not os.path.isfile(os.path.join(inst_dir(name), "meta.env")):
         return {"ok": False, "message": "环境不存在"}
+    if b.get("offline") is True:
+        b = dict(b, proxyId="", relay="", udp=False)
     errs, px = validate_env_body(b, False)
     if errs:
         return {"ok": False, "message": "；".join(errs)}
@@ -1320,6 +1320,8 @@ def edit_env(name, b):
     old = read_env(conf_path)
     new_conf = {"PROXY_URL": proxy_url_from(b, px, name), "EXPECT_IP": b.get("expectIP", ""), "TZ_OVERRIDE": b.get("tzOverride", ""),
                 "ACCEPT_LANGUAGE": b.get("acceptLanguage", "")}
+    if "udp" in b:
+        new_conf["SOCKS_UDP"] = "1" if b["udp"] else "0"
     if b.get("exitRule") in ("country", "region", "city", "any"):
         new_conf["EXIT_RULE"] = b["exitRule"]
     if "relay" in b:          # 链式代理的中转：整串地址，留空 = 不用；带 *** 沿用原密码
@@ -1330,7 +1332,9 @@ def edit_env(name, b):
             return {"ok": False, "message": "中转代理地址不对，例如 socks5://用户名:密码@1.2.3.4:1080"}
         if "***@" in rv:
             m_old = re.search(r"//([^:/@]*):([^@]*)@", old.get("RELAY_URL", ""))
-            rv = rv.replace("***@", (m_old.group(2) if m_old else "") + "@")
+            if not m_old or re.sub(r"(//[^:/@]*:)[^@]*@", r"\1***@", old["RELAY_URL"]) != rv:
+                return {"ok": False, "message": "中转地址已改变，请重新填写密码"}
+            rv = old["RELAY_URL"]
         new_conf["RELAY_URL"] = rv
     if b.get("screen"):
         new_conf["SCREEN"] = b["screen"]
@@ -1340,19 +1344,21 @@ def edit_env(name, b):
         new_conf["BROWSER"] = b["browser"]
     if "forwardLocalhost" in b:
         new_conf["FORWARD_LOCALHOST"] = "1" if b["forwardLocalhost"] else "0"
+    if ("easycc-" + name) in running_names()[0]:
+        new_conf["PROJECT"] = env_info(name, True)["project"]
     update_env(conf_path, new_conf)
     meta_up = {k: str(b[f]) for k, f in (("CPUS", "cpus"), ("MEMORY", "memory")) if str(b.get(f, "")).strip()}
     if meta_up:
         update_env(os.path.join(d, "meta.env"), meta_up, 0o644)
-    save_profile(name, {"group": b.get("group", "").strip(), "note": b.get("note", "").strip(), "proxyId": b.get("proxyId", ""),
+    save_profile(name, {"group": b.get("group", "").strip(), "note": b.get("note", "").strip(), "proxyId": b.get("proxyId", ""), "relayId": b.get("relayId", ""),
                         **({"keepAwake": bool(b["keepAwake"])} if "keepAwake" in b else {})})
     running = ("easycc-" + name) in running_names()[0]
     msgs = ["已保存"]
     norm = lambda k, v: (v or "country") if k == "EXIT_RULE" else (v or "")   # noqa: E731
-    net_changed = any(norm(k, old.get(k)) != norm(k, new_conf.get(k, old.get(k))) for k in ("PROXY_URL", "EXPECT_IP", "TZ_OVERRIDE", "ACCEPT_LANGUAGE", "EXIT_RULE", "RELAY_URL"))
+    net_changed = any(norm(k, old.get(k)) != norm(k, new_conf.get(k, old.get(k))) for k in ("PROXY_URL", "EXPECT_IP", "TZ_OVERRIDE", "ACCEPT_LANGUAGE", "EXIT_RULE", "RELAY_URL", "SOCKS_UDP"))
     if running and net_changed:
-        start_job("apply-net", name)
-        msgs.append("正在热更新网络（新代理不通会保持断网，请看任务结果）")
+        start_job("restart", name)
+        msgs.append("正在重启环境以重新绑定网卡，新代理不通时保持断网")
     # 项目目录：根目录内直接切换，根目录外要换挂载（easycc project 会处理重启）
     newdir = os.path.expanduser(str(b.get("dir", "")).strip())
     if newdir and newdir.rstrip("/") != env_info(name, running)["path"].rstrip("/"):
@@ -1363,7 +1369,7 @@ def edit_env(name, b):
     if running and new_conf.get("BROWSER") and (old.get("BROWSER") or "firefox") != new_conf["BROWSER"]:
         threading.Thread(target=rt_exec, args=(name, ["/usr/local/sbin/cbox-userland", "restart-browser"], 60), daemon=True).start()
         msgs.append("正在换成 %s（两个浏览器的登录数据各自独立）" % ("Chrome" if new_conf["BROWSER"] == "chrome" else "Firefox"))
-    if running and "forwardLocalhost" in b and (old.get("FORWARD_LOCALHOST", "0") == "1") != bool(b["forwardLocalhost"]):
+    if running and not net_changed and "forwardLocalhost" in b and (old.get("FORWARD_LOCALHOST", "0") == "1") != bool(b["forwardLocalhost"]):
         subprocess.Popen(["bash", CLI, "portfwd", name], env=cli_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          stdin=subprocess.DEVNULL, start_new_session=True)
     return {"ok": True, "message": "，".join(msgs)}
@@ -1373,8 +1379,8 @@ def clone_env(name, b):
     src = env_info(name)
     conf = read_env(os.path.join(inst_dir(name), "conf", "config.env"))
     new = str(b.get("name", "")).strip()
-    body = {"name": new, "kind": src["kind"], "dir": src["path"] if src["kind"] == "dev" else "", "root": src["root"], "proxy": parse_proxy(conf.get("PROXY_URL", "")),
-            "proxyId": src["proxyId"], "expectIP": src["expectIP"], "tzOverride": src["tzOverride"], "acceptLanguage": src["acceptLanguage"],
+    body = {"name": new, "offline": src["offline"], "kind": src["kind"], "dir": src["path"] if src["kind"] == "dev" else "", "root": src["root"], "proxy": parse_proxy(conf.get("PROXY_URL", "")),
+            "udp": src["udp"], "relay": conf.get("RELAY_URL", ""), "proxyId": src["proxyId"], "expectIP": src["expectIP"], "tzOverride": src["tzOverride"], "acceptLanguage": src["acceptLanguage"],
             "cpus": src["cpus"], "memory": src["memory"], "screen": src["screen"], "group": src["group"], "note": src["note"],
             "autostartBrowser": src["autostartBrowser"], "browser": src["browser"]}
     return create_env(body)
@@ -1534,7 +1540,7 @@ def _pull_image(job):
             for l in (r.stdout + r.stderr).splitlines()[-3:]:
                 _emit(job, "  " + l)
         # 我们发布的是 OCI 镜像包（索引套了一层），Docker / Podman 都统一先转成 docker load 格式
-        conv = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(HERE), "tools", "oci-to-docker.py"), dest,
+        conv = subprocess.Popen([sys.executable, "-B", os.path.join(os.path.dirname(HERE), "tools", "oci-to-docker.py"), dest,
                                  "--platform", "linux/" + settings().get("arch", "amd64")], stdout=subprocess.PIPE)
         p = subprocess.run([rt_bin(rt), "load"], stdin=conv.stdout, capture_output=True, text=True)
         conv.wait()
@@ -1623,15 +1629,18 @@ def _recv_exact(s, n):
 def _tunnel(px, host, port, timeout=10):
     """经代理打通到 host:port 的 TCP 隧道，返回 (socket, 握手耗时 ms)"""
     t0 = time.time()
-    s = socket.create_connection((px["host"], int(px["port"])), timeout=timeout)
+    if px.get("relay"):
+        s, _ = _tunnel(px["relay"], px["host"], int(px["port"]), timeout)
+    else:
+        s = socket.create_connection((px["host"], int(px["port"])), timeout=timeout)
     s.settimeout(timeout)
     if px.get("type", "socks5") == "socks5":
-        methods = b"\x00\x02" if px.get("user") else b"\x00"
+        methods = b"\x02" if px.get("user") else b"\x00"
         s.sendall(b"\x05" + bytes([len(methods)]) + methods)
         ver, method = _recv_exact(s, 2)
         if ver != 5:
             raise ValueError("对方不是 SOCKS5 服务")
-        if method == 0xFF:
+        if method not in methods:
             raise ValueError("代理不接受认证方式（多半要用户名密码）")
         if method == 2:
             u, p = px.get("user", "").encode(), px.get("pass", "").encode()
@@ -1656,10 +1665,38 @@ def _tunnel(px, host, port, timeout=10):
             if not c:
                 raise ConnectionError("代理服务器提前断开")
             data += c
+            if len(data) > 16384:
+                raise ValueError("响应过长")
         line = data.split(b"\r\n", 1)[0].decode(errors="replace")
-        if " 200" not in line:
+        if line.split()[1:2] != ["200"]:
             raise ValueError("代理返回 %s%s" % (line, "（用户名或密码错误）" if " 407" in line else ""))
     return s, int((time.time() - t0) * 1000)
+
+
+def download_speed(px):
+    """1 MiB HTTPS 样本，包含首字节等待，不含握手。测速失败单独显示。"""
+    import http.client
+    import ssl
+    host, size = "speed.cloudflare.com", 1048576
+    sock, ms = _tunnel(px, host, 443, timeout=7)
+    with sock, ssl.create_default_context().wrap_socket(sock, server_hostname=host) as conn:
+        start = time.monotonic()
+        conn.sendall(("GET /__down?bytes=%d HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" % (size, host)).encode())
+        with http.client.HTTPResponse(conn) as res:
+            res.begin()
+            if res.status != 200:
+                raise ValueError("测速站响应 %d" % res.status)
+            got = 0
+            while got < size:
+                remaining = 10 - (time.monotonic() - start)
+                if remaining <= 0:
+                    raise TimeoutError
+                conn.settimeout(remaining)
+                data = res.read1(min(65536, size - got))
+                if not data:
+                    raise ValueError("测速样本不完整")
+                got += len(data)
+    return ms, round(got * 8 / max(0.001, time.monotonic() - start) / 1e6, 2)
 
 
 def check_proxy(px):
@@ -1672,18 +1709,21 @@ def check_proxy(px):
                 "hosting": True, "error": "" if ok else "连接超时", "at": int(time.time())}
     res = {"ok": False, "at": int(time.time())}
     try:
-        s, ms = _tunnel(px, "ip-api.com", 80)
-        s.sendall(b"GET /json/?fields=status,message,query,country,countryCode,city,timezone,isp,org,hosting,proxy HTTP/1.1\r\n"
-                  b"Host: ip-api.com\r\nConnection: close\r\nUser-Agent: curl/8.5.0\r\n\r\n")
-        data = b""
-        while True:
-            c = s.recv(8192)
-            if not c:
-                break
-            data += c
-        s.close()
-        body = json.loads(data.split(b"\r\n\r\n", 1)[1].decode(errors="replace"))
-        res.update(ok=True, latency=ms, ip=body.get("query", ""), country=body.get("countryCode", ""), countryName=body.get("country", ""),
+        ms, speed = download_speed(px)
+        res.update(ok=True, latency=ms, mbps=speed, error="")
+    except Exception:
+        res["speedError"] = "无法完成 HTTPS 下载测速"
+    try:
+        s, ms = _tunnel(px, "ip-api.com", 80, timeout=6)
+        import http.client
+        with s, http.client.HTTPResponse(s) as response:
+            s.sendall(b"GET /json/?fields=status,message,query,country,countryCode,city,timezone,isp,org,hosting,proxy HTTP/1.1\r\n"
+                      b"Host: ip-api.com\r\nConnection: close\r\nUser-Agent: easyCC\r\n\r\n")
+            response.begin()
+            body = json.loads(response.read(65536))
+        if not body.get("query"):
+            raise ValueError("出口查询失败")
+        res.update(ok=True, latency=res.get("latency", ms), ip=body.get("query", ""), country=body.get("countryCode", ""), countryName=body.get("country", ""),
                    city=body.get("city", ""), timezone=body.get("timezone", ""), isp=body.get("isp", "") or body.get("org", ""),
                    hosting=bool(body.get("hosting")), error="")
     except ConnectionRefusedError:
@@ -1694,6 +1734,11 @@ def check_proxy(px):
         res["error"] = "域名解析失败：代理地址写错了"
     except Exception as exc:  # noqa: BLE001
         res["error"] = str(exc) or type(exc).__name__
+    if res["ok"]:
+        res.update(error="")
+        res.setdefault("ip", "出口未知")
+        for key in ("country", "countryName", "city", "timezone", "isp"):
+            res.setdefault(key, "")
     return res
 
 
@@ -1706,22 +1751,29 @@ def add_proxies(text, name="", group=""):
         if not line or line.startswith("#"):
             continue
         if "://" in line:
-            p = parse_proxy(line)
+            try:
+                u = urlsplit(line)
+                if u.scheme not in ("http", "socks5", "socks5h") or not u.port or u.path or u.query or u.fragment:
+                    raise ValueError
+                p = parse_proxy(line)
+            except ValueError:
+                bad.append("地址格式无效")
+                continue
         else:
             parts = line.split(":")
             if len(parts) in (2, 4):
                 p = {"type": "socks5", "host": parts[0], "port": parts[1], "user": parts[2] if len(parts) == 4 else "",
                      "pass": parts[3] if len(parts) == 4 else ""}
             else:
-                bad.append(line)
+                bad.append("格式无效")
                 continue
         try:
             p["port"] = int(p["port"])
         except (TypeError, ValueError):
-            bad.append(line)
+            bad.append("格式无效")
             continue
         if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", p["host"]) or not 1 <= p["port"] <= 65535:
-            bad.append(line)
+            bad.append("格式无效")
             continue
         lst.append(dict(p, id=uuid.uuid4().hex[:8], name=name if (name and added == 0) else "", group=group, check={}, createdAt=int(time.time())))
         added += 1
@@ -1733,26 +1785,185 @@ def add_proxies(text, name="", group=""):
 def proxy_public(p):
     q = dict(p)
     q["hasPass"] = bool(q.pop("pass", ""))
-    q["usedBy"] = [n for n in env_names() if read_json(os.path.join(inst_dir(n), "profile.json"), {}).get("proxyId") == p["id"]]
+    q["usedBy"] = [n for n in env_names() if p["id"] in [read_json(os.path.join(inst_dir(n), "profile.json"), {}).get(k) for k in ("proxyId", "relayId")]]
     return q
+
+
+def import_proxies(body):
+    import cbox_import
+    try:
+        source = body.get("source")
+        if source == "local":
+            nodes, skipped = cbox_import.local_clash()
+        else:
+            text = cbox_import.download(body["url"].strip()) if source == "url" else body["text"]
+            nodes, skipped = cbox_import.parse(text)
+    except Exception:
+        return {"ok": False, "message": "找不到本机 Clash 监听端口，请检查混合端口" if body.get("source") == "local"
+                else "导入失败，请检查 HTTPS 地址、文件格式或大小（最多 2 MiB）"}
+    with _write_lock:
+        lst = proxies()
+        seen = {build_proxy(p) for p in lst}
+        count = 0
+        for node in nodes:
+            url = build_proxy(node)
+            if url in seen:
+                continue
+            seen.add(url)
+            lst.append(dict(node, id=uuid.uuid4().hex[:8], createdAt=int(time.time()), check={},
+                            group=str(body.get("group", ""))[:60] or "导入"))
+            count += 1
+        if count:
+            save_proxies(lst)
+    message = "已导入 %s 个，重复 %s 个" % (count, len(nodes) - count)
+    if skipped:
+        message += "。已跳过 " + "、".join("%s × %s" % item for item in list(skipped.items())[:12])
+    if not nodes:
+        message += "。可在 Clash 中加载订阅，再选择本机 Clash 中转"
+    return {"ok": bool(nodes), "added": count, "message": message}
+
+
+def linked_proxy(p, library):
+    if not p.get("relayId"):
+        return dict(p)
+    first = library.get(p["relayId"])
+    if not first or first.get("relayId") or first["id"] == p["id"]:
+        raise ValueError("中转节点不可用，请重新选择")
+    return dict(p, relay=first)
+
+
+def test_route(body):
+    name = body.get("env", "")
+    if name and name not in env_names():
+        return {"ok": False, "error": "找不到环境"}
+    b = dict(body)
+    errors, px = validate_env_body(b, False)
+    if errors or b.get("offline"):
+        return {"ok": False, "error": "，".join(errors) or "网卡已离线"}
+    try:
+        outgoing = parse_proxy(proxy_url_from(b, px, name))
+        first = str(b.get("relay", "")).strip()
+        if first:
+            if "://" not in first:
+                first = "socks5://" + first
+            if "***@" in first:
+                old = read_env(os.path.join(inst_dir(name), "conf/config.env")).get("RELAY_URL", "")
+                if re.sub(r"(//[^:/@]*:)[^@]*@", r"\1***@", old) != first:
+                    raise ValueError
+                first = old
+            outgoing["relay"] = parse_proxy(first)
+        return check_proxy(outgoing)
+    except ValueError:
+        return {"ok": False, "error": "请检查中转地址和密码"}
+
+
+def update_proxy(body):
+    with _write_lock:
+        lst = proxies()
+        p = next((p for p in lst if p["id"] == body.get("id")), None)
+        if not p:
+            return {"ok": False, "message": "代理已删除，请刷新"}
+        new = dict(p)
+        for key in ("name", "group", "type", "host", "user"):
+            if key in body:
+                new[key] = str(body[key]).strip()
+        try:
+            new["port"] = int(body.get("port", p["port"]))
+        except (ValueError, TypeError):
+            return {"ok": False, "message": "端口应为 1 到 65535 之间的整数"}
+        if body.get("clearPassword"):
+            new["pass"] = ""
+        elif body.get("pass"):
+            new["pass"] = str(body["pass"])
+        elif p.get("pass") and any(new[k] != p[k] for k in ("host", "port", "type", "user")):
+            return {"ok": False, "message": "连接目标或账号已改变，请重新填写密码或勾选清除密码"}
+        if new.get("pass") and not new.get("user"):
+            return {"ok": False, "message": "请输入用户名或清除密码"}
+        errors, _ = validate_env_body({"proxy": new}, False)
+        if errors:
+            return {"ok": False, "message": errors[0]}
+        library = {item["id"]: item for item in lst}
+        new["relayId"] = body.get("relayId", p.get("relayId", "")) or ""
+        if new["relayId"]:
+            if not isinstance(new["relayId"], str) or any(item.get("relayId") == p["id"] for item in lst):
+                return {"ok": False, "message": "该节点已经是中转，不能再串接上游"}
+            try:
+                first = linked_proxy(new, library)["relay"]
+                if (first["host"], first["port"]) == (new["host"], new["port"]):
+                    raise ValueError("中转和落地不能是同一地址")
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+        changed = build_proxy(new) != build_proxy(p) or new["relayId"] != p.get("relayId", "")
+        bound = proxy_public(p)["usedBy"] if changed else []
+        if any(active_job(n) for n in bound):
+            return {"ok": False, "message": "关联环境有任务正在进行，请稍后保存"}
+        configs = {}
+        for name in bound:
+            path = os.path.join(inst_dir(name), "conf", "config.env")
+            conf = read_env(path)
+            if not conf.get("PROXY_URL") or conf["PROXY_URL"] == "offline":
+                continue
+            profile = read_json(os.path.join(inst_dir(name), "profile.json"), {})
+            is_exit = profile.get("proxyId") == p["id"]
+            edits = {"PROXY_URL" if is_exit else "RELAY_URL": build_proxy(new)}
+            if is_exit and (new["relayId"] or p.get("relayId")):
+                edits["RELAY_URL"] = build_proxy(library[new["relayId"]]) if new["relayId"] else ""
+            if conf.get("SOCKS_UDP") == "1" and (new["type"] != "socks5" or edits.get("RELAY_URL")):
+                return {"ok": False, "message": "请先关闭 %s 网卡的 UDP 转发" % name}
+            configs[name] = (path, edits, {k: conf.get(k, "") for k in edits}, is_exit)
+        if changed:
+            new["check"] = {}
+            for item in lst:
+                if item.get("relayId") == p["id"]:
+                    item["check"] = {}
+        running = running_names()[0] if configs else set()
+        written = []
+        try:
+            for name, (path, edits, old, _) in configs.items():
+                update_env(path, edits)
+                written.append((path, old))
+            p.update(new)
+            save_proxies(lst)
+        except OSError:
+            for path, old in written:
+                update_env(path, old)
+            return {"ok": False, "message": "保存失败，请检查磁盘和文件权限"}
+        restarted = []
+        for name in configs:
+            save_profile(name, {"exit": {}, **({"relayId": new["relayId"]} if configs[name][3] else {})})
+            if "easycc-" + name in running:
+                start_job("restart", name)
+                restarted.append(name)
+        return {"ok": True, "message": "代理已更新" + ("，正在重启 " + "、".join(restarted) if restarted else ""),
+                "changed": changed, "restarted": restarted}
 
 
 def check_proxies(ids):
     lst = proxies()
     targets = [p for p in lst if p["id"] in ids] if ids else lst
     results = {}
+    library = {p["id"]: p for p in lst}
+
+    def key(p, lib):
+        first = lib.get(p.get("relayId"))
+        return build_proxy(p), build_proxy(first) if first else None
 
     def one(p):
-        results[p["id"]] = check_proxy(p)
-    threads = [threading.Thread(target=one, args=(p,)) for p in targets]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(25)
-    for p in lst:
-        if p["id"] in results:
-            p["check"] = results[p["id"]]
-    save_proxies(lst)
+        try:
+            results[p["id"]] = check_proxy(linked_proxy(p, library))
+        except ValueError:
+            results[p["id"]] = {"ok": False, "at": int(time.time()), "error": "中转不可用"}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(one, targets))
+    originals = {p["id"]: key(p, library) for p in targets}
+    with _write_lock:
+        lst = proxies()
+        current = {p["id"]: p for p in lst}
+        for p in lst:
+            if p["id"] in results and key(p, current) == originals[p["id"]]:
+                p["check"] = results[p["id"]]
+        save_proxies(lst)
     return {"ok": True, "results": results}
 
 
@@ -1800,7 +2011,7 @@ def import_inspect(path):
     tid = uuid.uuid4().hex[:12]
     _imports[tid] = (path, m, time.time() + 1800)
     px = parse_proxy(m.get("proxy", ""))
-    return {"ok": True, "tmp": tid, "name": m["name"], "suggestedName": unique_name(m["name"]), "kind": m.get("kind", "dev"),
+    return {"ok": True, "tmp": tid, "offline": m.get("proxy") == "offline", "name": m["name"], "suggestedName": unique_name(m["name"]), "kind": m.get("kind", "dev"),
             "group": m.get("group", ""), "note": m.get("note", ""), "path": m.get("path", ""), "pathExists": os.path.isdir(m.get("path", "")),
             "proxy": {"type": px["type"], "host": px["host"], "port": px["port"], "user": px["user"]}, "needPassword": bool(px["user"]) and not px["pass"],
             "withLogin": m.get("withLogin"), "files": m["homeFiles"], "bytes": m["homeBytes"], "exportedAt": m.get("exportedAt"), "exit": m.get("exit") or {}}
@@ -1816,7 +2027,7 @@ def import_commit(b):
         px["pass"] = b["pass"]
     st = m.get("settings") or {}
     kind = m.get("kind", "dev")
-    body = {"name": str(b.get("name", "")).strip(), "kind": kind, "dir": str(b.get("dir", "")).strip(), "proxy": px,
+    body = {"offline": m.get("proxy") == "offline", "name": str(b.get("name", "")).strip(), "kind": kind, "dir": str(b.get("dir", "")).strip(), "proxy": px,
             "group": m.get("group", ""), "note": m.get("note", ""), "expectIP": st.get("expectIP", ""), "tzOverride": st.get("tzOverride", ""),
             "acceptLanguage": st.get("acceptLanguage", ""), "screen": st.get("screen", ""), "cpus": st.get("cpus", ""), "memory": st.get("memory", ""),
             "autostartBrowser": st.get("autostartBrowser", True)}
@@ -1921,6 +2132,15 @@ def open_terminal(name, what):
 def open_vscode(name):
     if FAKE:
         return {"ok": True, "message": "（演示）已用 VS Code 打开"}
+    if IS_MAC and runtime() == "vm":
+        import cbox_vscode
+        editor = "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+        if os.path.isfile(editor) and "easycc-" + name in running_names()[0]:
+            try:
+                cbox_vscode.prepare(name, editor)
+            except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+                # The installed Remote-SSH extension can still perform its own setup.
+                pass
     p = subprocess.run(["bash", CLI, "code", name], capture_output=True, text=True, env=cli_env(), timeout=30)
     return {"ok": p.returncode == 0, "message": "已用 VS Code / Cursor 打开" if p.returncode == 0 else (p.stderr or p.stdout).strip()[-200:]}
 
@@ -2449,7 +2669,7 @@ def clash_source(kind, ident):
             return None
         conf = read_env(os.path.join(inst_dir(ident), "conf", "config.env"))
         prof = read_json(os.path.join(inst_dir(ident), "profile.json"), {})
-        if not conf.get("PROXY_URL"):
+        if not conf.get("PROXY_URL") or conf.get("PROXY_URL") == "offline":
             return None
         ex = prof.get("exit") or {}
         relay = parse_proxy(conf["RELAY_URL"]) if conf.get("RELAY_URL") else None
@@ -2735,11 +2955,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, clone_env(name, b))
             if act == "terminal":
                 return self.send(200, open_terminal(name, b.get("what", "shell")))
+            if act == "native-desktop":
+                return self.send(200, screen_sharing(name))
             if act == "vscode":
                 return self.send(200, open_vscode(name))
             if act == "check":
                 conf = read_env(os.path.join(inst_dir(name), "conf", "config.env"))
-                r = check_proxy(parse_proxy(conf.get("PROXY_URL", "")))
+                if conf.get("PROXY_URL") == "offline":
+                    return self.send(200, {"ok": False, "error": "网卡处于离线模式"})
+                px = parse_proxy(conf["PROXY_URL"])
+                if conf.get("RELAY_URL"):
+                    px["relay"] = parse_proxy(conf["RELAY_URL"])
+                r = check_proxy(px)
                 if r.get("ok"):
                     save_profile(name, {"exit": {"ip": r["ip"], "country": r["country"], "location": ", ".join(x for x in (r["city"], r["countryName"]) if x),
                                                  "timezone": r["timezone"], "at": r["at"]}})
@@ -2751,24 +2978,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True, "job": start_job("open-url", name, url)})
             if act == "persona-reset":
                 return self.send(200, persona_reset(name))
-            if act == "hostaccess":
-                d = inst_dir(name)
-                up = {}
-                if "access" in b:
-                    up["HOST_ACCESS"] = "1" if b["access"] else "0"
-                    if not b["access"]:
-                        up["HOST_SSH"] = "0"
-                if "ssh" in b:
-                    up["HOST_SSH"] = "1" if b["ssh"] else "0"
-                    if b["ssh"]:
-                        up["HOST_ACCESS"] = "1"
-                update_env(os.path.join(d, "conf", "config.env"), up)
-                if ("easycc-" + name) in running_names()[0]:
-                    code, out = rt_exec(name, ["/usr/local/sbin/cbox-hostaccess", "sync", "--wait"], 60)
-                    if code != 0:
-                        return self.send(200, {"ok": False, "message": "设置失败：%s" % out[-200:]})
-                on = up.get("HOST_ACCESS") == "1"
-                return self.send(200, {"ok": True, "message": ("已授权 %s 访问本机：环境里 host.internal:端口 = 本机 localhost:端口" % name) if on else "已撤销 %s 访问本机" % name})
             if act == "ports":
                 if b.get("action"):
                     return self.send(200, ports_change(name, b))
@@ -2813,31 +3022,25 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/import/commit":
             return self.send(200, import_commit(b))
         if path == "/api/proxies":
-            return self.send(200, add_proxies(b.get("text", ""), b.get("name", ""), b.get("group", "")))
+            with _write_lock:
+                result = add_proxies(b.get("text", ""), b.get("name", ""), b.get("group", ""))
+            return self.send(200, result)
         if path == "/api/proxies/check":
             return self.send(200, check_proxies(b.get("ids") or []))
+        if path == "/api/proxies/import":
+            return self.send(200, import_proxies(b))
         if path == "/api/proxies/test":
-            px = b.get("proxy") or {}
-            if b.get("env") and not px.get("pass"):
-                cur = parse_proxy(read_env(os.path.join(inst_dir(b["env"]), "conf", "config.env")).get("PROXY_URL", ""))
-                if cur["user"] == px.get("user", ""):
-                    px["pass"] = cur["pass"]
-            if b.get("proxyId"):
-                px = next((p for p in proxies() if p["id"] == b["proxyId"]), px)
-            return self.send(200, check_proxy(px))
+            return self.send(200, test_route(b))
         if path == "/api/proxies/delete":
             ids = set(b.get("ids") or [])
-            save_proxies([p for p in proxies() if p["id"] not in ids])
+            with _write_lock:
+                lst = proxies()
+                if any(p.get("relayId") in ids and p["id"] not in ids for p in lst):
+                    return self.send(200, {"ok": False, "message": "请先解除其他节点对该中转的引用"})
+                save_proxies([p for p in lst if p["id"] not in ids])
             return self.send(200, {"ok": True, "message": "已删除 %d 个代理" % len(ids)})
         if path == "/api/proxies/update":
-            lst = proxies()
-            for p in lst:
-                if p["id"] == b.get("id"):
-                    for k in ("name", "group"):
-                        if k in b:
-                            p[k] = str(b[k])[:60]
-            save_proxies(lst)
-            return self.send(200, {"ok": True})
+            return self.send(200, update_proxy(b))
         if path == "/api/pick-folder":
             return self.send(200, pick_folder(b.get("start", ""), str(b.get("title") or "选择项目目录")[:40]))
         if path == "/api/build":
@@ -2923,7 +3126,6 @@ def main():
         threading.Thread(target=_cloud_loop, daemon=True).start()
     if _subs():
         threading.Thread(target=sub_server_port, daemon=True).start()   # 手机上的订阅要能随时更新
-    threading.Thread(target=_pkg_loop, daemon=True).start()
     threading.Thread(target=_kl_loop, daemon=True).start()
     threading.Thread(target=_elastic_loop, daemon=True).start()
     if "--no-open" not in sys.argv:

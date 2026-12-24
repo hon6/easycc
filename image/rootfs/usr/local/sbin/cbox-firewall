@@ -1,18 +1,6 @@
 #!/bin/bash
-# 防火墙：除 mihomo 用户连上游代理外，任何直连外网都不通；
-# 其余所有 TCP 透明转给 mihomo，DNS 转给 mihomo 的 DNS，其余 UDP / ICMP / IPv6 一律拒绝。
-# 联网闸门（CBOX_GATE）：装好时是关着的，环境里的程序（dev 等）连不上 mihomo、上不了网；
-# cbox-net 的关键检查全部通过后才打开，检查没通过 / 手动暂停时关上（已有连接也立即断开）。
-# 用法：cbox-firewall apply <代理IP> <代理端口> [允许直连的网段,逗号分隔]
-#       cbox-firewall check
-#       cbox-firewall gate open|close|status
+# 仅有一张独立网卡，检查期间封锁普通用户的所有外网连接。
 set -euo pipefail
-
-REDIR_PORT=7892
-DNS_PORT=1053
-WEB_PORT=6080
-SSH_PORT=22
-ADMIN_PORT=7681
 CHECKER_UID=65533   # gate.py 检查专用身份
 
 pick_backend() {
@@ -28,50 +16,19 @@ pick_backend() {
 }
 
 apply_v4() {
-  local pip="$1" pport="$2" allow="${3:-}"
-  local uid; uid="$(id -u mihomo)"
-
-  iptables -w -F; iptables -w -X; iptables -w -t nat -F; iptables -w -t nat -X
   iptables -w -P OUTPUT DROP
   iptables -w -P INPUT DROP
   iptables -w -P FORWARD DROP
-
-  # ---- 入站：只放回包、管理后台、noVNC 网页桌面和 SSH ----
+  iptables -w -F
+  iptables -w -X
   iptables -w -A INPUT -i lo -j ACCEPT
   iptables -w -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-  iptables -w -A INPUT -p tcp --dport "$WEB_PORT" -j ACCEPT
-  iptables -w -A INPUT -p tcp --dport "$SSH_PORT" -j ACCEPT
-  iptables -w -A INPUT -p tcp --dport "$ADMIN_PORT" -j ACCEPT
-  iptables -w -A INPUT -p tcp --dport 7682 -j ACCEPT   # 端口隧道（带令牌）
-
-  # ---- 出站（filter）----
-  iptables -w -N CBOX_GATE 2>/dev/null; iptables -w -A OUTPUT -j CBOX_GATE   # 联网闸门，必须排在最前
-  gate_close
   iptables -w -A OUTPUT -o lo -j ACCEPT
-  iptables -w -N CBOX_HOST 2>/dev/null; iptables -w -A OUTPUT -j CBOX_HOST   # 访问本机（授权后才有规则）
-  # 透明转发改写成 127.0.0.1 的包，过滤链里仍记着原来的出口网卡（eth0），按目标地址放行
-  iptables -w -A OUTPUT -d 127.0.0.0/8 -j ACCEPT
-  iptables -w -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-  # 唯一的出网通道：mihomo 进程 → 上游代理
-  iptables -w -A OUTPUT -m owner --uid-owner "$uid" -d "$pip" -p tcp --dport "$pport" -j ACCEPT
-  local cidr
-  for cidr in ${allow//,/ }; do
-    iptables -w -A OUTPUT -d "$cidr" -j ACCEPT
-  done
-  iptables -w -A OUTPUT -p tcp -j REJECT --reject-with tcp-reset
-  iptables -w -A OUTPUT -j REJECT --reject-with icmp-port-unreachable
-
-  # ---- 透明转发（nat）：不认代理环境变量的程序也只能走 mihomo ----
-  iptables -w -t nat -A OUTPUT -m owner --uid-owner "$uid" -j RETURN
-  iptables -w -t nat -N CBOX_HOST 2>/dev/null; iptables -w -t nat -A OUTPUT -j CBOX_HOST
-  # DNS 先接管：Docker 自定义网络的 DNS 是 127.0.0.11，必须排在 127/8 放行之前，否则查询会经宿主机泄漏
-  iptables -w -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
-  iptables -w -t nat -A OUTPUT -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
-  iptables -w -t nat -A OUTPUT -d 127.0.0.0/8 -j RETURN
-  for cidr in ${allow//,/ }; do
-    iptables -w -t nat -A OUTPUT -d "$cidr" -j RETURN
-  done
-  iptables -w -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports "$REDIR_PORT"
+  iptables -w -N CBOX_GATE
+  gate_close
+  iptables -w -A OUTPUT -o eth0 -j CBOX_GATE
+  iptables -w -A OUTPUT -o eth0 -p tcp -j ACCEPT
+  iptables -w -A OUTPUT -o eth0 -p udp -j ACCEPT
 }
 
 apply_v6() {
@@ -91,12 +48,11 @@ apply_v6() {
 }
 
 gate_close() {
-  iptables -w -F CBOX_GATE
-  iptables -w -A CBOX_GATE -m owner --uid-owner 0 -j RETURN
-  iptables -w -A CBOX_GATE -m owner --uid-owner "$CHECKER_UID" -j RETURN
-  # mihomo 的入口：代理端口 7890、透明转发 7892（透明转发的包在这里已经被改写成 127.0.0.1:7892）
-  iptables -w -A CBOX_GATE -d 127.0.0.0/8 -p tcp --dport 7890 -j REJECT --reject-with tcp-reset
-  iptables -w -A CBOX_GATE -d 127.0.0.0/8 -p tcp --dport "$REDIR_PORT" -j REJECT --reject-with tcp-reset
+  # Insert the deny rule first. Never flush a closed gate while traffic is allowed.
+  [ "$(gate_status)" = closed ] && return 0
+  iptables -w -A CBOX_GATE -j REJECT
+  iptables -w -I CBOX_GATE -m owner --uid-owner 0 -j RETURN
+  iptables -w -I CBOX_GATE -m owner --uid-owner "$CHECKER_UID" -j RETURN
 }
 
 gate_open() { iptables -w -F CBOX_GATE; }
@@ -108,13 +64,16 @@ gate_status() {
 
 check() {
   iptables -w -S OUTPUT | grep -q -- '-P OUTPUT DROP' || { echo "OUTPUT 默认策略不是 DROP"; return 1; }
-  iptables -w -t nat -S OUTPUT | grep -q -- "--to-ports $REDIR_PORT" || { echo "透明转发规则缺失"; return 1; }
+  iptables -w -C OUTPUT -o eth0 -j CBOX_GATE
+  [ -f /sys/class/net/eth0/tun_flags ]
+  [ "$(ls /sys/class/net | sort | xargs)" = "eth0 lo" ]
+  grep -qx 'nameserver 192.168.127.1' /etc/resolv.conf
   echo ok
 }
 
 case "${1:-}" in
-  apply) shift; pick_backend; apply_v4 "$@"; apply_v6; check >/dev/null ;;
+  apply) shift; pick_backend; apply_v4; apply_v6; check >/dev/null ;;
   check) check ;;
   gate) case "${2:-}" in open) gate_open ;; close) gate_close ;; status) gate_status ;; *) echo "用法: $0 gate open|close|status" >&2; exit 2 ;; esac ;;
-  *) echo "用法: $0 apply <代理IP> <端口> [直连网段] | check" >&2; exit 2 ;;
+  *) echo "用法: $0 apply | check" >&2; exit 2 ;;
 esac

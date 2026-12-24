@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+[ ! -r /etc/profile.d/cbox-env.sh ] || . /etc/profile.d/cbox-env.sh
+rm -f "$HOME/.cache/pcmanfm-socket--1"
+mkdir -p "$HOME/Desktop" "$HOME/Templates" "$HOME/Documents" "$HOME/Downloads" "$HOME/Pictures" "$HOME/.config/tint2" "$HOME/.config/pcmanfm/default" "$HOME/.local/share/applications"
+cd "$HOME/.local/share/applications"
+launcher() {
+  cat > "home-$1.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$1
+Name[zh_CN]=$2
+Name[zh_TW]=$2
+Name[zh_HK]=$2
+Icon=$3
+Exec=$4
+Terminal=false
+EOF
+}
+launcher web 浏览器 firefox /usr/local/bin/cbox-browser
+launcher files 文件夹 /usr/share/icons/Humanity/places/48/folder.svg pcmanfm
+launcher text 文本编辑器 /usr/share/icons/Humanity/apps/48/accessories-text-editor.svg mousepad
+launcher calc 计算器 /usr/share/icons/Humanity/apps/48/accessories-calculator.svg galculator
+launcher terminal 终端 utilities-terminal "xterm -fa 'Noto Sans Mono CJK SC' -fs 12 -e bash -l"
+if [ ! -f "$HOME/.config/desktop-initialized" ]; then
+  for item in files web text calc; do install -m755 "home-$item.desktop" "$HOME/Desktop/$item.desktop"; done
+  touch "$HOME/.config/desktop-initialized"
+fi
+panel="$HOME/.config/tint2/home.rc"
+if [ ! -f "$panel" ]; then
+  sed -e '/^launcher_item_app/d' -e 's/^panel_size = .*/panel_size = 100% 50/' \
+      -e 's/^launcher_icon_size = .*/launcher_icon_size = 32/' -e 's/^launcher_padding = .*/launcher_padding = 14 6 12/' \
+      -e 's/^panel_items = .*/panel_items = LTC/' -e 's/^launcher_icon_theme = .*/launcher_icon_theme = Humanity/' \
+      -e 's/^time1_format = .*/time1_format = %H:%M/' -e 's/^time2_format = .*/time2_format = %x/' /etc/xdg/tint2/tint2rc > "$panel"
+  for item in files web text calc terminal; do echo "launcher_item_app = $PWD/home-$item.desktop" >> "$panel"; done
+fi
+desktop="$HOME/.config/pcmanfm/default/desktop-items-0.conf"
+if [ ! -f "$desktop" ]; then
+  cat > "$desktop" <<EOF
+[*]
+wallpaper_mode=stretch
+wallpaper_common=1
+wallpaper=/usr/local/share/easycc/lake.png
+desktop_bg=#24405b
+desktop_fg=#ffffff
+desktop_shadow=#172331
+desktop_font=Noto Sans CJK SC 11
+show_wm_menu=1
+show_documents=1
+show_trash=1
+show_mounts=0
+EOF
+fi
+pcmanfm --desktop &
+exec tint2 -c "$panel"

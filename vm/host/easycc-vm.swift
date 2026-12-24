@@ -4,9 +4,7 @@
 //   easycc-vm stop  --dir <状态目录>
 //
 // 状态目录里：disk.img（系统盘，首次从 rootfs.img.gz 展开成稀疏文件）、docker.sock（Mac 上的 docker 命令连它）、
-// console.log（虚拟机串口输出）、vm.pid、ports（每行一个端口：Mac 本机 127.0.0.1:端口 → 虚拟机 127.0.0.1:端口）、guest.json（虚拟机 IP）。
-// Mac 的 /Users 经 virtiofs 共享进虚拟机同一路径，所以 Docker 挂载项目目录的路径和 Mac 上一样。
-// 和虚拟机通信都走 vsock（只有本机能连）：虚拟机里的 easycc-vsock-agent 收到 "DOCKER" / "TCP 端口" / "POWEROFF"。
+// docker.sock 和环境服务经 vsock 连接。仅共享各环境指定目录。
 import Foundation
 import Virtualization
 
@@ -82,7 +80,7 @@ if let h = FileHandle(forUpdatingAtPath: dataDisk) {
 // ---------- 虚拟机配置 ----------
 let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: kernel))
 boot.initialRamdiskURL = URL(fileURLWithPath: initrd)
-boot.commandLine = "console=hvc0 root=/dev/vda rw quiet easycc.share=\(dir)"
+boot.commandLine = "console=hvc0 root=/dev/vda rw quiet"
 let cfg = VZVirtualMachineConfiguration()
 cfg.bootLoader = boot
 cfg.cpuCount = cpus
@@ -94,20 +92,10 @@ do {
     cfg.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: att), VZVirtioBlockDeviceConfiguration(attachment: datt)]
 } catch { die("系统盘打不开：\(error.localizedDescription)") }
 
-let net = VZVirtioNetworkDeviceConfiguration()
-net.attachment = VZNATNetworkDeviceAttachment()
-let macFile = dir + "/mac"
-if let s = try? String(contentsOfFile: macFile, encoding: .utf8), let m = VZMACAddress(string: s.trimmingCharacters(in: .whitespacesAndNewlines)) {
-    net.macAddress = m
-} else {
-    let m = VZMACAddress.randomLocallyAdministered()
-    try? m.string.write(toFile: macFile, atomically: true, encoding: .utf8)
-    net.macAddress = m
-}
-cfg.networkDevices = [net]
-
+// No NAT, bridge or host network. Per-environment NIC frames travel over vsock.
+cfg.networkDevices = []
 let share = VZVirtioFileSystemDeviceConfiguration(tag: "users")
-share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: "/Users"), readOnly: false))
+share.share = VZMultipleDirectoryShare(directories: [:])
 var shares: [VZDirectorySharingDeviceConfiguration] = [share]
 // macOS 13+ 的 Apple 芯片：Rosetta 共享给虚拟机，amd64 的环境镜像（含 Kiteline）也能跑
 #if arch(arm64)
@@ -144,7 +132,7 @@ vm.delegate = delegate
 
 func cleanup() {
     unlink(dir + "/docker.sock"); unlink(pidFile)
-    try? fm.removeItem(atPath: dir + "/guest.json")
+    try? fm.removeItem(atPath: dir + "/isolated")
 }
 
 // ---------- 字节搬运 ----------
@@ -191,6 +179,7 @@ func bridge(_ client: Int32, _ header: String) {
 }
 
 func listenUnix(_ path: String) -> Int32 {
+    guard path.utf8.count <= 103 else { die("套接字路径过长") }
     unlink(path)
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     var addr = sockaddr_un()
@@ -200,18 +189,6 @@ func listenUnix(_ path: String) -> Int32 {
     let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
     if ok != 0 { die("监听 \(path) 失败") }
     chmod(path, 0o600)
-    listen(fd, 128)
-    return fd
-}
-
-func listenTCP(_ port: UInt16) -> Int32? {
-    let fd = socket(AF_INET, SOCK_STREAM, 0)
-    var on: Int32 = 1
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
-    var a = sockaddr_in()
-    a.sin_family = sa_family_t(AF_INET); a.sin_port = port.bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
-    let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-    if ok != 0 { close(fd); return nil }
     listen(fd, 128)
     return fd
 }
@@ -228,16 +205,40 @@ func acceptLoop(_ fd: Int32, header: String) {
     }
 }
 
-// 端口转发：ports 文件里列的端口，Mac 本机 127.0.0.1:端口 → 虚拟机 127.0.0.1:端口（Docker 在虚拟机里发布到 127.0.0.1）
-var tcpListeners: [UInt16: Int32] = [:]
-var busyLogged = Set<UInt16>()
-func syncPorts() {
-    let want = Set(((try? String(contentsOfFile: dir + "/ports", encoding: .utf8)) ?? "")
-        .split(whereSeparator: { $0 == "\n" || $0 == "," || $0 == " " }).compactMap { UInt16($0) })
-    for (p, fd) in tcpListeners where !want.contains(p) { close(fd); tcpListeners.removeValue(forKey: p) }
-    for p in want where tcpListeners[p] == nil {
-        if let fd = listenTCP(p) { tcpListeners[p] = fd; busyLogged.remove(p); acceptLoop(fd, header: "TCP \(p)\n") }
-        else if !busyLogged.contains(p) { busyLogged.insert(p); log("端口 \(p) 被占用（别的程序在用，过会儿再试）") }
+// Host writes one manifest for each active environment. No HOME or VM
+// state directory is exposed through virtiofs. Reconcile on the VM queue.
+var listeners: [String: Int32] = [:]
+var mounts: [String: String] = [:]
+func syncShares() {
+    let path = dir + "/shares"
+    var next: [String: String] = [:]
+    var sockets: [String: String] = [:]
+    for file in (try? fm.contentsOfDirectory(atPath: path)) ?? [] {
+        guard file.hasSuffix(".json"),
+              let data = fm.contents(atPath: path + "/" + file),
+              let spec = try? JSONDecoder().decode([String: String].self, from: data),
+              let id = spec["id"], id.range(of: "^[a-f0-9]{16}$", options: .regularExpression) != nil else { continue }
+        for key in ["home","projects","conf"] { next[id + "-" + key] = spec[key] }
+        for service in ["admin","vnc","ssh","tunnel","nic"] {
+            sockets[dir + "/" + id + "-" + service] = "SOCK " + id + " " + service + "\n"
+        }
+    }
+    if next != mounts, let device = vm.directorySharingDevices.first as? VZVirtioFileSystemDevice {
+        device.share = VZMultipleDirectoryShare(directories: next.mapValues {
+            VZSharedDirectory(url: URL(fileURLWithPath: $0), readOnly: false)
+        })
+        mounts = next
+    }
+    for (path, fd) in listeners where sockets[path] == nil {
+        shutdown(fd, SHUT_RDWR)
+        close(fd)
+        unlink(path)
+        listeners.removeValue(forKey: path)
+    }
+    for (path, header) in sockets where listeners[path] == nil {
+        let fd = listenUnix(path)
+        listeners[path] = fd
+        acceptLoop(fd, header: header)
     }
 }
 
@@ -272,10 +273,11 @@ vm.start { result in
     switch result {
     case .failure(let e): die("虚拟机启动失败：\(e.localizedDescription)")
     case .success:
+        try? "\(getpid())".write(toFile: dir + "/isolated", atomically: true, encoding: .utf8)
         log("虚拟机已启动")
         acceptLoop(listenUnix(dir + "/docker.sock"), header: "DOCKER\n")
-        syncPorts()
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in syncPorts() }
+        syncShares()
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in syncShares() }
     }
 }
 RunLoop.main.run()

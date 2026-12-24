@@ -21,9 +21,9 @@ start_desktop() {
   printf '%s\n' "$pw" | vncpasswd -f > "$H/.vnc/passwd"; chown dev "$H/.vnc/passwd"; chmod 600 "$H/.vnc/passwd"
   rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
   as_dev Xtigervnc :1 -geometry "$SCREEN" -depth 24 -rfbport 5901 -localhost \
-    -rfbauth "$H/.vnc/passwd" -AlwaysShared -AcceptSetDesktopSize -dpi 96 >>"$RUN/vnc.log" 2>&1
+    -rfbauth "$H/.vnc/passwd" -AlwaysShared -AcceptSetDesktopSize -FrameRate 60 -SendPrimary=0 -SendCutText=1 -AcceptCutText=1 -dpi 96 >>"$RUN/vnc.log" 2>&1
   for _ in $(seq 1 50); do [ -S /tmp/.X11-unix/X1 ] && break; sleep 0.2; done
-  as_dev env CBOX_AUTOSTART_BROWSER="$AUTOSTART_BROWSER" "${KL_ENV[@]}" bash -lc 'exec dbus-launch --exit-with-session openbox-session' >>"$RUN/openbox.log" 2>&1
+  as_dev env HOME_DESKTOP="${HOME_DESKTOP:-0}" CBOX_AUTOSTART_BROWSER="$AUTOSTART_BROWSER" "${KL_ENV[@]}" bash -lc 'exec dbus-launch --exit-with-session openbox-session' >>"$RUN/openbox.log" 2>&1
   # 浏览器常驻（openbox 自启动之外再保一道；只会跑一份）
   [ "$AUTOSTART_BROWSER" = 1 ] && { sleep 2; as_dev /usr/local/bin/cbox-browser-keeper; }
 }
@@ -57,8 +57,12 @@ start_all() {
   [ -f "$H/.profile" ] || cp -a --update=none /opt/dev-skel/. "$H/" 2>/dev/null || cp -an /opt/dev-skel/. "$H/"
   chown dev "$H" 2>/dev/null || true
   set_engine
+  if [ "${HOME_DESKTOP:-0}" = 1 ]; then
+    sed -i '/<application class=".*" type="normal"><decor>no<.*<maximized>true/d' /etc/xdg/openbox/rc.xml
+  fi
   restore_kiteline
   start_desktop
+  [ "${HOME_DESKTOP:-0}" != 1 ] || return 0
   start_kiteline
   start_agents
 }

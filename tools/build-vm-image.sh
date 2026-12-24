@@ -87,6 +87,6 @@ SIZE_MB=$(( $(du -sm root | cut -f1) * 13 / 10 + 300 ))
 mke2fs -q -t ext4 -L easycc-root -d root -E root_owner=0:0 rootfs.img "${SIZE_MB}M"
 gzip -c -6 rootfs.img > "$OUT/rootfs.img.gz"
 # 版本号带系统盘内容的哈希：内容变了虚拟机就会换新系统盘（数据盘不动）
-echo "alpine=$ALPINE kernel=$KVER built=$(date +%F) sha=$(sha256sum rootfs.img | cut -c1-12)" > "$OUT/VERSION"
+echo "isolated=1 alpine=$ALPINE kernel=$KVER built=$(date +%F) sha=$(sha256sum rootfs.img | cut -c1-12)" > "$OUT/VERSION"
 ls -la "$OUT"
 say "完成：$OUT"

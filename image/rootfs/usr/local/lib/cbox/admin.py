@@ -1,5 +1,5 @@
 """easyCC 管理后台（root 运行，容器内 7681 端口，主机上只映射到 127.0.0.1）。
-引导页、出口 IP、上游代理实测、环境干净度检查、Kiteline 配对码、一键重置。只用标准库（二维码用系统的 python3-qrcode）。"""
+引导页、出口 IP、环境干净度检查、Kiteline 配对码、一键重置。只用标准库（二维码用系统的 python3-qrcode）。"""
 import hmac
 import io
 import json
@@ -22,7 +22,6 @@ import agents  # noqa: E402
 RUN = os.environ.get("CBOX_RUN", "/run/cbox")
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = 7681
-PROXY = "http://127.0.0.1:7890"
 APP_STORE = "https://apps.apple.com/app/id6825244029"
 KITELINE_CFG = "/home/dev/.config/kiteline/config.json"
 CONF_FILE = os.environ.get("CBOX_CONF", "/etc/cbox/config.env")
@@ -68,11 +67,9 @@ def token():
 
 
 def sh(cmd, timeout=20, user=None, stdin=None):
-    """运行命令，返回 (退出码, 输出)。user=dev / mihomo 时降权运行"""
+    """运行命令，返回 (退出码, 输出)。user=dev 时降权运行"""
     if user == "dev":
         cmd = ["runuser", "-u", "dev", "--"] + cmd
-    elif user == "mihomo":
-        cmd = ["setpriv", "--reuid", "mihomo", "--regid", "mihomo", "--init-groups"] + cmd
     try:
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
         return p.returncode, (p.stdout or "").strip()
@@ -82,8 +79,8 @@ def sh(cmd, timeout=20, user=None, stdin=None):
         return 127, str(exc)
 
 
-def curl(url, proxy=True, timeout=12, user=None, extra=()):
-    cmd = ["curl", "-q", "-fsS", "--max-time", str(timeout)] + (["-x", PROXY] if proxy else ["--noproxy", "*"]) + list(extra) + [url]
+def curl(url, timeout=12, user=None, extra=()):
+    cmd = ["curl", "-q", "-fsS", "--max-time", str(timeout)] + ["--noproxy", "*"] + list(extra) + [url]
     return sh(cmd, timeout + 3, user)
 
 
@@ -97,53 +94,27 @@ def get_json(url, timeout=12):
         return None
 
 
-def exit_ip(proxy=True, user=None):
+def exit_ip(user=None):
     for u in ("https://api4.ipify.org", "https://ipv4.icanhazip.com", "https://ipinfo.io/ip", "http://ip-api.com/line/?fields=query",
               "https://api.ipify.org", "https://ifconfig.me/ip"):
-        code, out = curl(u, proxy=proxy, user=user, timeout=10)
+        code, out = curl(u, user=user, timeout=10)
         if code == 0 and re.fullmatch(r"[0-9a-fA-F.:]+", out):
             return out
     return ""
 
 
-def mihomo_secret():
-    try:
-        m = re.search(r"^secret:\s*(\S+)", open("/etc/mihomo/config.yaml").read(), re.M)
-        return m.group(1) if m else ""
-    except OSError:
-        return ""
-
-
-def mihomo_delay():
-    url = "http://127.0.0.1:9090/proxies/exit/delay?timeout=6000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
-    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + mihomo_secret()})
-    try:
-        with urllib.request.urlopen(req, timeout=8) as r:
-            return json.load(r).get("delay")
-    except Exception:  # noqa: BLE001
-        return None
-
-
-# ---------------- 状态 ----------------
-
 def status():
     c = conf()
     st = load_env(os.path.join(RUN, "status.env"))
     state = open(os.path.join(RUN, "state")).read().strip() if os.path.exists(os.path.join(RUN, "state")) else "unknown"
-    _, mihomo = sh(["pgrep", "-x", "mihomo"])
     _, claude_v = sh(["bash", "-lc", "claude --version 2>/dev/null"], 10, "dev")
     installing = False
     os_name = load_env("/etc/os-release").get("PRETTY_NAME", "")
-    try:
-        proxy = json.load(open(os.path.join(RUN, "proxy.json")))
-        proxy_desc = "%s://%s%s:%s" % (proxy["type"], (proxy["user"] + ":***@") if proxy.get("user") else "", proxy["host"], proxy["port"])
-    except (OSError, ValueError, KeyError):
-        proxy_desc = ""
     return {
         "state": state, "killswitch": os.path.exists(os.path.join(RUN, "killswitch")), "gate": gate_state(),
         "exitIP": st.get("EXIT_IP", ""), "location": st.get("LOCATION", ""), "country": st.get("COUNTRY", ""),
         "timezone": st.get("TIMEZONE", ""), "acceptLanguage": st.get("ACCEPT_LANGUAGE", ""), "started": st.get("STARTED", ""),
-        "expectIP": c.get("EXPECT_IP", ""), "proxy": proxy_desc, "mihomo": bool(mihomo),
+        "expectIP": c.get("EXPECT_IP", ""),
         "claude": claude_v or ("安装中…" if installing else ""), "os": os_name, "arch": os.uname().machine,
         "hostname": os.uname().nodename, "kiteline": os.path.exists("/usr/local/bin/kiteline"),
         "instance": c.get("INSTANCE", ""), "hostDir": c.get("HOST_DIR", ""),
@@ -172,149 +143,6 @@ def write_conf(updates):
         f.write("\n".join(out) + "\n")
     os.chmod(CONF_FILE + ".tmp", 0o600)
     os.replace(CONF_FILE + ".tmp", CONF_FILE)
-
-
-def parse_proxy(url):
-    u = urlsplit(url or "")
-    try:
-        port = u.port or 1080
-    except ValueError:
-        port = 1080
-    t = (u.scheme or "socks5").lower()
-    return {"type": "http" if t in ("http", "https") else "socks5", "host": u.hostname or "", "port": port,
-            "user": unquote(u.username or ""), "pass": unquote(u.password or "")}
-
-
-def build_proxy(d):
-    auth = ""
-    if d.get("user"):
-        auth = quote(d["user"], safe="") + (":" + quote(d.get("pass", ""), safe="") if d.get("pass") else "") + "@"
-    return "%s://%s%s:%s" % (d["type"], auth, d["host"], d["port"])
-
-
-def get_config():
-    c = conf()
-    p = parse_proxy(c.get("PROXY_URL", ""))
-    return {"type": p["type"], "host": p["host"], "port": p["port"], "user": p["user"], "hasPass": bool(p["pass"]),
-            "expectIP": c.get("EXPECT_IP", ""), "tzOverride": c.get("TZ_OVERRIDE", ""), "acceptLanguage": c.get("ACCEPT_LANGUAGE", ""),
-            "exitRule": c.get("EXIT_RULE", "") or "country", "allowDirect": c.get("ALLOW_DIRECT_CIDRS", ""),
-            "relay": mask_url(c.get("RELAY_URL", ""))}
-
-
-def mask_url(url):
-    """中转地址给页面看：密码换成 ***"""
-    if not url:
-        return ""
-    p = parse_proxy(url)
-    return build_proxy(dict(p, **{"pass": "***" if p["pass"] else ""}))
-
-
-def relay_from_body(b):
-    """中转代理：整串地址；留空 = 不用链式代理；带 *** 的表示沿用原来的密码"""
-    v = str(b.get("relay", "") or "").strip()
-    if not v:
-        return ""
-    if "://" not in v:
-        v = "socks5://" + v
-    p = parse_proxy(v)
-    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", p["host"] or "") or not 1 <= int(p["port"]) <= 65535:
-        raise ValueError("中转代理地址不对，例如 socks5://用户名:密码@1.2.3.4:1080")
-    if p["pass"] == "***":
-        old = parse_proxy(conf().get("RELAY_URL", ""))
-        p["pass"] = old["pass"] if old["host"] == p["host"] else ""
-    return build_proxy(p)
-
-
-def proxy_from_body(b):
-    """校验表单；密码留空且 keepPass 时沿用现在的密码"""
-    t = b.get("type", "socks5")
-    host = str(b.get("host", "")).strip()
-    try:
-        port = int(b.get("port") or 0)
-    except (TypeError, ValueError):
-        port = 0
-    if t not in ("socks5", "http"):
-        raise ValueError("代理类型只能是 SOCKS5 或 HTTP")
-    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
-        raise ValueError("服务器地址不对：填 IP 或域名")
-    if not 1 <= port <= 65535:
-        raise ValueError("端口要在 1–65535 之间")
-    user = str(b.get("user", ""))
-    pw = str(b.get("pass", ""))
-    if not pw and b.get("keepPass"):
-        cur = parse_proxy(conf().get("PROXY_URL", ""))
-        if cur["user"] == user:
-            pw = cur["pass"]
-    return {"type": t, "host": host, "port": port, "user": user, "pass": pw}
-
-
-def test_proxy(b):
-    try:
-        d = proxy_from_body(b)
-    except ValueError as exc:
-        return {"ok": False, "steps": [{"name": "检查填写", "ok": False, "detail": str(exc)}]}
-    try:
-        relay = relay_from_body(b)
-    except ValueError as exc:
-        return {"ok": False, "steps": [{"name": "检查填写", "ok": False, "detail": str(exc)}]}
-    # 链式代理时环境只能直连中转：测中转这一跳，落地节点在「保存并应用」后由联网检查验证
-    code, out = sh(["/usr/local/sbin/cbox-net", "test", relay or build_proxy(d)], 60)
-    try:
-        return json.loads(out.splitlines()[-1])
-    except (ValueError, IndexError):
-        return {"ok": False, "steps": [{"name": "运行检测", "ok": False, "detail": out or "检测失败（%d）" % code}]}
-
-
-_apply_lock = threading.Lock()
-
-
-def apply_config(b):
-    try:
-        d = proxy_from_body(b)
-    except ValueError as exc:
-        return {"ok": False, "message": str(exc)}
-    expect = str(b.get("expectIP", "")).strip()
-    tz = str(b.get("tzOverride", "")).strip()
-    lang = str(b.get("acceptLanguage", "")).strip()
-    if expect and not re.fullmatch(r"[0-9a-fA-F.:]{3,45}", expect):
-        return {"ok": False, "message": "预期出口 IP 格式不对"}
-    if tz and (".." in tz or not os.path.isfile("/usr/share/zoneinfo/" + tz)):
-        return {"ok": False, "message": "时区不存在，例如 America/Los_Angeles、Asia/Tokyo"}
-    if lang and not re.fullmatch(r"[A-Za-z0-9 ,;=.\-]{1,100}", lang):
-        return {"ok": False, "message": "浏览器语言格式不对，例如 en-US, en"}
-    try:
-        relay = relay_from_body(b)
-    except ValueError as exc:
-        return {"ok": False, "message": str(exc)}
-    rule = str(b.get("exitRule", "") or conf().get("EXIT_RULE", "") or "country")
-    if rule not in EXIT_RULES:
-        return {"ok": False, "message": "出口变化规则不对"}
-    if not _apply_lock.acquire(blocking=False):
-        return {"ok": False, "message": "上一次应用还没完成"}
-    try:
-        c = conf()
-        old = {k: c.get(k, "") for k in ("PROXY_URL", "EXPECT_IP", "TZ_OVERRIDE", "ACCEPT_LANGUAGE", "EXIT_RULE", "RELAY_URL")}
-        write_conf({"PROXY_URL": build_proxy(d), "EXPECT_IP": expect, "TZ_OVERRIDE": tz, "ACCEPT_LANGUAGE": lang, "EXIT_RULE": rule,
-                    "RELAY_URL": relay})
-        code, out = sh(["/usr/local/sbin/cbox-net", "apply"], 200)
-        if code != 0:
-            reason = gate_reason() if code == 3 else (out.splitlines() or ["未知错误"])[-1]
-            # 新配置不通：恢复原配置，避免把自己锁在外面
-            write_conf(old)
-            code2, _ = sh(["/usr/local/sbin/cbox-net", "apply"], 200)
-            return {"ok": False, "message": "新配置不可用：%s。%s" % (reason, "已恢复原配置" if code2 == 0 else "恢复原配置也失败了，请检查网络"),
-                    "restored": code2 == 0}
-        after = load_env(os.path.join(RUN, "status.env"))
-        restarted = after.get("BROWSER_RESTARTED") == "1"
-        return {"ok": True, "message": "已应用：出口 IP %s，时区 %s%s" % (after.get("EXIT_IP", ""), after.get("TIMEZONE", ""),
-                                                                    "，浏览器已按新时区 / 语言重启" if restarted else "")}
-    finally:
-        _apply_lock.release()
-
-
-# ---------------- 联网闸门 ----------------
-
-EXIT_RULES = ("country", "region", "city", "any")
 
 
 def gate_state():
@@ -353,7 +181,7 @@ def gate_action(act, body):
                 os.remove("/etc/cbox/exit-base.json")
             except OSError:
                 pass
-        # 放行中只重做检查；关着时完整重新应用（可能是代理、时区要重设）
+        # 放行中只重做检查；关着时完整重新应用（可能需要重设时区）
         is_open = sh(["/usr/local/sbin/cbox-firewall", "gate", "status"])[1] == "open"
         cmd = ["/usr/local/sbin/cbox-net", "recheck" if is_open and not body.get("rebase") else "apply"]
     elif act == "pause":
@@ -456,56 +284,6 @@ def browser_open(url):
 
 # ---------------- 访问本机 ----------------
 
-def host_access_status():
-    code, out = sh(["/usr/local/sbin/cbox-hostaccess", "status"], 10)
-    try:
-        return json.loads(out)
-    except ValueError:
-        return {"enabled": False, "ssh": False, "certs": [], "error": out}
-
-
-def host_access_set(b):
-    up = {}
-    if "access" in b:
-        up["HOST_ACCESS"] = "1" if b["access"] else "0"
-        if not b["access"]:
-            up["HOST_SSH"] = "0"
-    if "ssh" in b:
-        up["HOST_SSH"] = "1" if b["ssh"] else "0"
-        if b["ssh"]:
-            up["HOST_ACCESS"] = "1"
-    if not up:
-        return {"ok": False, "message": "没有要改的"}
-    write_conf(up)
-    code, out = sh(["/usr/local/sbin/cbox-hostaccess", "sync", "--wait"], 60)
-    st = host_access_status()
-    if code != 0:
-        return dict(st, ok=False, message="设置失败：%s" % (out.splitlines()[-1] if out else code))
-    msg = ("已授权访问本机：环境里访问 host.internal:端口 = 电脑本机的 localhost:端口（导入本地证书 %d 张）" % len(st.get("certs") or [])) if st.get("enabled") else "已撤销访问本机"
-    if st.get("ssh"):
-        msg += "；SSH 已授权：环境里 ssh host 即登录电脑本机"
-    return dict(st, ok=True, message=msg)
-
-
-# ---------------- 上游代理实测 ----------------
-
-def check_proxy():
-    try:
-        raw = open(os.path.join(RUN, "proxy.json")).read()
-    except OSError:
-        return {"ok": False, "steps": [{"name": "读取代理配置", "ok": False, "detail": "容器还没完成启动"}]}
-    code, out = sh(["python3", "-I", os.path.join(HERE, "probe.py")], 40, "mihomo", raw)
-    try:
-        res = json.loads(out)
-    except ValueError:
-        res = {"ok": False, "steps": [{"name": "运行检测", "ok": False, "detail": out or "检测程序出错（%d）" % code}]}
-    res["delay"] = mihomo_delay()
-    res["mihomo"] = sh(["pgrep", "-x", "mihomo"])[0] == 0
-    return res
-
-
-# ---------------- 环境干净度检查 ----------------
-
 def check_env():
     items = []
 
@@ -513,29 +291,9 @@ def check_env():
         items.append({"name": name, "level": level, "detail": detail, "hint": hint})
 
     code, out = sh(["/usr/local/sbin/cbox-firewall", "check"])
-    add("防火墙", "pass" if code == 0 else "fail", "出站默认拒绝，只有 mihomo 能连上游代理" if code == 0 else out or "规则缺失",
-        "" if code == 0 else "重启实例")
-
-    code, _ = curl("https://1.1.1.1", proxy=False, timeout=5, user="mihomo")
-    add("直连外网", "pass" if code != 0 else "fail", "已封锁（绕开代理直连 1.1.1.1 失败）" if code != 0 else "能直连，防火墙失效！")
-
-    ip_proxy = exit_ip(True)
-    ip_trans = exit_ip(False, "dev")
-    same_family = (":" in ip_proxy) == (":" in ip_trans)
-    if ip_proxy and (ip_trans == ip_proxy or (ip_trans and not same_family)):
-        add("出口一致", "pass", "带代理和不带代理的程序出口都是 %s" % ip_proxy)
-    else:
-        add("出口一致", "fail", "代理出口 %s，透明转发出口 %s" % (ip_proxy or "获取失败", ip_trans or "获取失败"))
-
-    code, _ = sh(["curl", "-q", "-6", "-fsS", "--noproxy", "*", "--max-time", "5", "https://api6.ipify.org"], 8, "dev")
-    add("IPv6", "pass" if code != 0 else "fail", "已封锁" if code != 0 else "IPv6 能直连出去，会泄漏真实地址")
-
-    _, out = sh(["dig", "+short", "+time=3", "+tries=1", "example.com"], 8, "dev")
-    fake = out.splitlines()[-1] if out else ""
-    if fake.startswith("198.18."):
-        add("DNS 不泄漏", "pass", "系统 DNS 查询被 mihomo 接管（返回假 IP %s），真实查询经代理发出" % fake)
-    else:
-        add("DNS 不泄漏", "fail", "DNS 查询没有被接管：%s" % (out or "无结果"))
+    add("网卡隔离", "pass" if code == 0 else "fail", "eth0" if code == 0 else "网卡检查失败")
+    ip_net = exit_ip("dev")
+    add("网络连接", "pass" if ip_net else "fail", ip_net or "无法确认出口")
 
     dns = get_json("https://edns.ip-api.com/json")
     if dns and dns.get("dns"):
@@ -551,7 +309,7 @@ def check_env():
     else:
         add("时区匹配", "warn", "查不到出口 IP 的时区，当前 %s" % tz_sys)
 
-    ip = ip_proxy or geo.get("ip", "")
+    ip = ip_net or geo.get("ip", "")
     rep = get_json("https://api.ipapi.is/?q=%s" % ip) if ip else None
     if not isinstance(rep, dict) or rep.get("error"):
         rep = None
@@ -577,7 +335,7 @@ def check_env():
     code, out = curl("https://api.anthropic.com/v1/models", timeout=12, extra=["-o", "/dev/null", "-w", "%{http_code}"])
     add("Claude API", "pass" if out in ("401", "403", "200") else "fail",
         "api.anthropic.com 可达（HTTP %s）" % out if out in ("401", "403", "200") else "api.anthropic.com 不可达（%s）" % (out or code))
-    code, out = sh(["curl", "-q", "-sS", "-L", "--max-time", "15", "-x", PROXY, "-o", "/dev/null", "-w", "%{http_code} %{url_effective}",
+    code, out = sh(["curl", "-q", "-sS", "-L", "--max-time", "15", "-o", "/dev/null", "-w", "%{http_code} %{url_effective}",
                     "https://claude.ai/login"], 18)
     if "unavailable" in out:
         add("claude.ai 地区", "fail", "claude.ai 提示所在地区不可用（%s）" % out, "换一个受支持地区的出口 IP")
@@ -593,13 +351,13 @@ def check_env():
     try:
         if engine == "chrome":
             cp = json.load(open("/etc/opt/chrome/policies/managed/easycc.json"))
-            ok = (cp.get("ProxySettings") or {}).get("ProxyServer") == "socks5://127.0.0.1:7890" and cp.get("WebRtcIPHandling") == "disable_non_proxied_udp"
+            ok = cp.get("WebRtcIPHandling") == "disable_non_proxied_udp"
         else:
             pol = open("/etc/firefox/policies/policies.json").read()
             ok = '"media.peerconnection.enabled"' in pol and '"Locked": true' in pol.replace('"Locked":true', '"Locked": true')
     except (OSError, ValueError):
         ok = False
-    add("浏览器", "pass" if ok else "warn", "%s（英文界面）锁定走代理（远程 DNS），已关 WebRTC、定位、DoH、遥测" % ("Chrome" if engine == "chrome" else "Firefox")
+    add("浏览器", "pass" if ok else "warn", "%s（英文界面）已关 WebRTC、定位、DoH、遥测" % ("Chrome" if engine == "chrome" else "Firefox")
         if ok else "浏览器策略缺失")
 
     osr = load_env("/etc/os-release").get("PRETTY_NAME", "")
@@ -873,12 +631,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, kiteline())
         if u.path == "/api/gate":
             return self.send(200, gate_state())
-        if u.path == "/api/config":
-            return self.send(200, get_config())
         if u.path == "/api/projects":
             return self.send(200, list_projects((parse_qs(u.query).get("path") or [""])[0]))
-        if u.path == "/api/hostaccess":
-            return self.send(200, host_access_status())
         if u.path == "/api/agents":
             return self.send(200, {"agents": agents.list_agents("fresh" in u.query)})
         m = re.match(r"^/api/agents/([a-z0-9-]+)/log$", u.path)
@@ -898,20 +652,12 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}") if n else {}
         except ValueError:
             body = {}
-        if u.path == "/api/check/proxy":
-            return self.send(200, check_proxy())
         if u.path == "/api/check/env":
             return self.send(200, check_env())
-        if u.path == "/api/proxy/test":
-            return self.send(200, test_proxy(body))
-        if u.path == "/api/proxy/apply":
-            return self.send(200, apply_config(body))
         if u.path == "/api/project":
             return self.send(200, set_project(body.get("path", "")))
         if u.path == "/api/project/mkdir":
             return self.send(200, make_dir(body.get("path", ""), body.get("name", "")))
-        if u.path == "/api/hostaccess":
-            return self.send(200, host_access_set(body))
         if u.path == "/api/browser/open":
             return self.send(200, browser_open(body.get("url", "")))
         if u.path == "/api/kiteline/renew":

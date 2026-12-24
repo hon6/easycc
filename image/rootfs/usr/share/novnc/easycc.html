@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>浏览器</title>
+<title>桌面</title>
 <style>
 html,body{margin:0;height:100%;background:#141416;overflow:hidden}
 #screen{width:100%;height:100%}
@@ -15,7 +15,7 @@ html,body{margin:0;height:100%;background:#141416;overflow:hidden}
 </head>
 <body>
 <div id="screen"></div>
-<div id="msg"><i></i><span id="msgT">正在打开浏览器…</span></div>
+<div id="msg"><i></i><span id="msgT">正在打开桌面…</span></div>
 <script type="module">
 // easyCC 环境浏览器：只显示环境里的 Firefox，不要 noVNC 的工具条。
 // 网址参数：password（VNC 密码）、name（环境名，窗口标题显示「环境名 浏览器」）
@@ -23,7 +23,7 @@ import RFB from './core/rfb.js';
 
 const q = new URLSearchParams(location.search);
 const name = q.get('name') || '';
-document.title = (name ? name + ' ' : '') + '浏览器';
+document.title = (name ? name + ' ' : '') + '桌面';
 const url = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/websockify';
 const msg = document.getElementById('msg'), msgT = document.getElementById('msgT');
 // 在 easyCC.app 里：剪贴板交给原生外壳读写（WebKit 不让网页随便读剪贴板）
@@ -35,6 +35,8 @@ function connect() {
   rfb.scaleViewport = true;      // 窗口多大画面就多大
   rfb.resizeSession = true;      // 环境桌面跟着窗口改分辨率
   rfb.focusOnClick = true;
+  rfb.compressionLevel = 1;
+  rfb.qualityLevel = 8;
   rfb.addEventListener('connect', () => { retry = 0; msg.style.display = 'none'; rfb.focus(); });
   rfb.addEventListener('disconnect', () => {
     msg.style.display = 'flex'; msgT.textContent = '连接断开，正在重连…';
@@ -42,6 +44,7 @@ function connect() {
   });
   // 环境里复制的内容 → 电脑剪贴板
   rfb.addEventListener('clipboard', e => {
+    if (!document.hasFocus() || !e.detail.text) return;
     if (native) native.postMessage(e.detail.text);
     else if (navigator.clipboard) navigator.clipboard.writeText(e.detail.text).catch(() => {});
   });
@@ -51,8 +54,9 @@ connect();
 // 电脑剪贴板 → 环境，再按 Ctrl+V（原生外壳在 ⌘V 时调用）
 window.easyccPaste = text => {
   if (!rfb) return;
-  if (text) rfb.clipboardPasteFrom(text);
-  setTimeout(() => sendCtrl('v'), 30);
+  if (!text) return;
+  rfb.clipboardPasteFrom(text.replace(/\r\n/g, '\n'));
+  setTimeout(() => sendCtrl('v'), 70);
 };
 
 // Mac 的 ⌘ 当 Ctrl 用：⌘C / ⌘X / ⌘A / ⌘T / ⌘W / ⌘L / ⌘R / ⌘F / ⌘Z …（环境里是 Linux 的 Firefox）
@@ -62,10 +66,21 @@ function sendCtrl(k) {
   rfb.sendKey(k.charCodeAt(0), null);
   rfb.sendKey(XK_Control_L, 'ControlLeft', false);
 }
+window.easyccShortcut = sendCtrl;
+document.addEventListener('paste', e => {
+  const t = e.clipboardData && e.clipboardData.getData('text/plain');
+  if (t) { e.preventDefault(); window.easyccPaste(t); }
+}, true);
 function onKey(e) {
   if (!rfb) return;
   if (e.key === 'Meta') { e.stopPropagation(); return; }          // ⌘ 自己不发给环境（不然是 Super 键）
-  if (!e.metaKey) return;
+  if (!e.metaKey) {
+    if (!native && e.ctrlKey && e.code === 'KeyV' && navigator.clipboard) {
+      e.stopPropagation();e.preventDefault();
+      if (e.type === 'keydown') navigator.clipboard.readText().then(window.easyccPaste, () => sendCtrl('v'));
+    }
+    return;
+  }
   const k = e.key.length === 1 ? e.key.toLowerCase() : null;
   if (!k) return;
   e.stopPropagation();

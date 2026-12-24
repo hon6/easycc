@@ -10,19 +10,19 @@
 
 ## 它做什么
 
-- **只能经代理出网**：iptables 默认拒绝所有出站，只放行 mihomo 连上游 socks5 / http 代理；其余 TCP 透明转进 mihomo，DNS 由 mihomo 接管（fake-ip，查询经代理发出），UDP、ICMP、IPv6 一律封锁。防火墙装不上就拒绝启动。支持**链式代理**（`RELAY_URL`：环境 → 中转 → 落地，域名在落地节点解析）。
-- **检查通过才放行外网**：环境启动时外网先关着（防火墙 `CBOX_GATE` 链挡住环境里的程序访问 mihomo），`gate.py` 的关键检查全部有结果且通过才打开：防火墙、直连封锁、代理连接、透明转发出口一致、IPv6、DNS 接管、出口地区（**中国大陆出口一律不放行**，内置大陆网段表 + 两家定位交叉核对）、出口规则（固定 IP `EXPECT_IP`，或 `EXIT_RULE` = 同一国家（默认）/ 州省 / 城市 / 不限）、Anthropic 对出口的响应、DNS 出口（解析服务器在哪个国家；在大陆不放行，别国给出提示并建议链式代理）、系统时区、浏览器实际时区与语言。没通过时环境照常能用（终端、文件、本地服务），只是不能上网，后台按 15 秒到 5 分钟退避自动重试；放行中每 5 分钟复查，明确违规立即断网，只是超时连续 3 次才断。后台可手动暂停 / 恢复外网、「以当前出口为准」。
+- **隔离网卡**。工作环境只接入 TAP 网卡。宿主网关通过选定的 SOCKS5 或 HTTP CONNECT 节点出网，连接失败不回退直连。工作环境没有 Clash 服务、代理监听端口或节点凭据。DNS 通过选定链路访问 1.1.1.1 的 HTTPS DNS 服务。单跳 SOCKS5 可选 UDP，需要同地址中继。
+- **联网检查**。防火墙默认封锁普通应用的外网。出口地区、DNS、时区和语言等检查通过后才放行。网卡离线时没有默认路由，桌面和本地文件仍然可用。网络诊断仍能观察到出口地址、时延和协议差异。
 - **地区一致**：Ubuntu 24.04，时区、浏览器语言按出口 IP 自动匹配；每个环境有自己的网卡地址、主机名、字体组合和分辨率。
-- **自带浏览器**：Firefox 或 Chrome 网页桌面（noVNC），锁定走代理，关闭 WebRTC、定位、DoH、遥测。
-- **管理后台**（深色控制台）：流量链路图、出口 IP、环境检查评分、**在线修改 socks5 / http 代理**（先测试再应用，新代理不通自动恢复原配置）、**浏览并切换项目目录**、Kiteline 配对码、一键重置。
+- **家用桌面**。新建时可选离线桌面，提供任务栏、文件夹、浏览器、文本编辑器和计算器。点击项目目录下的显示器图标打开，Mac 支持双向文本剪贴板和可选的系统屏幕共享。
+- **管理后台**。查看网络和出口检查结果、暂停或恢复外网、切换项目目录以及管理浏览器和 Agent。代理设置在宿主机客户端修改。
 - **SSH**：VS Code / Cursor Remote-SSH 直接连。
 - **Kiteline**：amd64 镜像自带（无界面模式），后台显示配对二维码和 6 位验证码。
 
 ## 客户端（环境管理器）
 
-类似指纹浏览器的客户端：环境列表（分组、搜索、批量启动 / 停止 / 删除）、新建 / 编辑 / 复制环境、代理库（批量导入，检测出口 IP、国家、延迟、机房还是住宅）、任务队列和日志、一键打开环境后台 / 浏览器桌面 / 终端里的 Claude / VS Code。
+代理库支持添加、编辑、检测、1 MiB HTTPS 下载测速、本机 Clash 端口和订阅导入。支持普通 HTTP CONNECT、SOCKS5、Clash YAML 或 Base64 列表。订阅地址仅在本机使用一次。其他协议可以先在本机 Clash 中选好，再把其监听端口作为中转。请检查外部代理的分流规则。首跳配置为域名时需要宿主机解析该节点地址。
 
-**虚拟浏览器**：每个环境都带一个独立的 Firefox，和环境同一个出口 IP、时区、语言（锁定走代理，关了 WebRTC、定位）。也可以建只要浏览器的「浏览器环境」，不需要项目目录。链接可以这样送进环境浏览器打开（环境没启动会先启动）：
+编辑落地代理时可选一个上游中转，环境和库内检测都按两跳顺序连接。修改连接信息会重启正在使用的关联环境。启动前请保存工作。新建浏览器或家用桌面环境无需选择项目。可以用下列方法打开链接。
 - 客户端里点「打开链接」，或者每行的链接按钮；
 - 命令行 `./easycc open <环境> <链接>`；
 - 「设置」里把「发送到 easyCC」拖到电脑浏览器的书签栏，看到链接点一下就能选环境打开。
@@ -37,28 +37,30 @@
 ## 用 easycc 命令
 
 ```bash
-./easycc build                       # 默认 amd64（带 Kiteline）；--arch arm64 原生更快但没有 Kiteline
+./tools/build-gateway.sh             # 从源码运行前需要 Go 1.26.3 或更高版本
+./easycc build                       # Mac 内置虚拟机和 WSL 载入校验过的 amd64 底包
 ./easycc create us1 --dir ~/code/myapp --proxy 'socks5://user:pass@1.2.3.4:1080'
                                          # 项目根目录默认是 ~/code（--root 可指定），后台里可以切换其下的任意项目
-./easycc start us1                   # 自检通过才算启动成功
+./easycc start us1                   # 联网检查未通过时只开放本地服务
 ./easycc admin us1                   # 管理后台
 ./easycc claude us1                  # 在容器里跑 claude（tmux 里，可由 Kiteline 接管）
 ./easycc code us1                    # VS Code Remote-SSH 打开 /workspace
 ./easycc project us1                 # 换项目：Mac 上弹出访达选择窗口；根目录外的会改挂载并重启
 ```
 
-自动选择运行时的顺序：Apple container → Docker → Podman。也可以用 `EASYCC_RUNTIME=docker` 指定。
-数据放在 `~/.easycc/<实例>/`：`conf/config.env` 是配置，`home/` 里是浏览器、Claude 登录和 Kiteline 配对。
+Mac 使用内置的隔离虚拟机，Windows 使用 WSL2。Linux 需要支持 /dev/net/tun 的 Docker 或 Podman。工作环境的网络隔离不覆盖宿主机的安装、更新、测速或用户单独运行的外部代理。
+宿主机在 ~/.easycc/<实例>/conf/config.env 保存节点配置，guest/ 仅包含获准共享的设置。home/ 保存用户数据。包含登录信息或密码的导出文件需要妥善保管。
 
-## 直接用 Docker Compose
+## Docker Compose（Linux x86_64）
 
 ```bash
-cp .env.example .env    # 填 PROXY_URL
-docker compose up -d --build
+./tools/build-gateway.sh linux amd64
+cp .env.example .env    # 填写 PROXY_URL，项目目录应与 .env 隔离
+DOCKER_CONFIG=$(mktemp -d) docker compose up -d --build
 docker compose logs     # 里面有管理后台令牌、VNC 密码
 ```
 
-管理后台地址：`http://127.0.0.1:7681/login?k=<ADMIN_TOKEN>`。所有端口都只监听本机。
+工作容器不挂载 .env。单独的网关服务负责联网和本机管理端口。修改 .env 后重新创建两项服务。管理地址为 http://127.0.0.1:7681/ 。
 
 ## 访问环境里的开发服务（localhost）
 
@@ -81,14 +83,13 @@ docker compose logs     # 里面有管理后台令牌、VNC 密码
 
 | 平台 | 运行时 | 打包 |
 | --- | --- | --- |
-| macOS 26（Apple 芯片） | App 自带的 Apple container | `manager/macos/build-app.sh` |
-| macOS 12–25（Apple 芯片） | App 自带的小虚拟机（Alpine + Docker，macOS 13 起用 Rosetta 跑 amd64 环境） | 同上（打包时带上 `dist/vm/arm64`） |
-| macOS 12–25（Intel） | 同上，x86_64 版 | `APP_ARCH=x86_64 manager/macos/build-app.sh` |
+| macOS 13 及以上（Apple 芯片） | 内置 Alpine 虚拟机和 Rosetta | `manager/macos/build-app.sh` |
+| macOS 12 及以上（Intel） | 内置 x86_64 虚拟机 | `APP_ARCH=x86_64 manager/macos/build-app.sh` |
 | Linux | 系统里的 Docker 或 Podman | `tools/build-linux.sh` → `easycc-linux-*.tar.gz`，解压后 `./install.sh` |
 | Windows（预览） | Windows 自带的 WSL2 + easyCC 自己的发行版 | `tools/build-windows.sh` → `easycc-windows-x64-*.zip` |
 
 - 虚拟机系统：`tools/build-vm-image.sh arm64|amd64`（在 Linux 上做，不需要 root）。虚拟机程序 `vm/host/easycc-vm.swift`，虚拟机里的启动脚本和 vsock 代理在 `vm/guest/`。命令：`easycc vm start|stop|status`。
-- 环境镜像是 OCI 包；Docker / Podman / 虚拟机载入前用 `tools/oci-to-docker.py` 转成 docker load 格式。
+- Mac 和 Windows 从官网载入经 SHA-256 校验的底包。Linux 从 image/Dockerfile 构建。先执行 tools/build-gateway.sh，打包时指定目标系统和架构。
 
 ## 环境里的 AI agent
 
@@ -116,7 +117,7 @@ npm 程序包由电脑本机从国内镜像下载、放进环境的 npm 缓存�
 | `easycc` | 命令行（bash）：建环境、启动、停止、SSH、端口转发等 |
 | `manager/` | 客户端：本机管理服务（Python 标准库）+ 网页界面；`macos/` 是原生外壳，`linux/` 是 Linux 的启动器 |
 | `image/` | 环境镜像：Dockerfile 和镜像里的脚本（防火墙、联网检查、环境后台、agent 安装） |
-| `vm/` | macOS 12–25 用的小虚拟机（宿主程序和虚拟机里的启动脚本） |
+| `vm/` | Mac 虚拟机、启动脚本和跨平台网关 |
 | `tools/` | 打包和构建工具 |
 | `site/` | 官网 |
 

@@ -1,0 +1,33 @@
+name: Publish easyCC 0.10.0 preview
+on:
+  push:
+    tags:
+      - v0.10.0
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'hon6/easycc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify installers against the committed manifest
+        working-directory: releases/0.10.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk '{print $2}' SHA256SUMS.txt | xargs -n 1 -P 4 bash -ec '
+            curl -fsSL --proto "=https" --connect-timeout 20 --retry 6 --retry-all-errors --continue-at - --output "$1" "https://easycc.betac.cn/releases/$1"
+          ' --
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload verified assets
+        working-directory: releases/0.10.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+            --title "easyCC 0.10.0 预览版" --notes-file NOTES.md \
+            *.dmg *.zip *.tar.gz SHA256SUMS.txt

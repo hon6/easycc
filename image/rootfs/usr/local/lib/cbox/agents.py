@@ -3,7 +3,7 @@
 - 环境默认不预装任何 agent，用户在环境后台挑选安装。
 - 安装在 dev 用户下进行，程序放在 ~/.local（home 挂在电脑上，重启环境不丢）。
 - 每次安装写日志 /run/cbox/agents/<id>.log、状态 <id>.json，页面轮询日志显示安装过程。
-- 网络走环境的出口（透明代理），npm 官方源不通时自动换国内镜像源。
+- 网络走环境的出口，npm 官方源不通时自动换国内镜像源。
 """
 import json
 import os
@@ -17,28 +17,6 @@ WANTED_FILE = "/home/dev/.config/easycc/agents.json"     # 用户装过的 agent
 
 NPM = '''
 npm config set prefix "$HOME/.local" >/dev/null 2>&1
-# 安装加速：请电脑本机从国内镜像下载程序包放进 ~/.cache/easycc/pkgs（环境的流量照样全走代理），再加进 npm 缓存
-P="$HOME/.cache/easycc/pkgs/{id}"; mkdir -p "$HOME/.cache/easycc/pkg-requests"; rm -rf "$P"
-printf '{{"npm":"{pkg}","at":%s}}' "$(date +%s)" > "$HOME/.cache/easycc/pkg-requests/{id}.json"
-echo "==> 请电脑本机下载程序包（国内镜像，更快）"
-# 电脑本机在下载就一直等（30 秒没进度才放弃），每 5 秒报一次进度；最多 30 分钟
-w=0; lp=""; still=0; shown=0
-while [ $w -lt 1800 ] && [ ! -f "$P/.done" ] && [ ! -f "$P/.error" ]; do
-  sleep 1; w=$((w+1))
-  pr="$(cat "$P/.progress" 2>/dev/null)"
-  if [ -n "$pr" ] && [ "$pr" != "$lp" ]; then
-    lp="$pr"; still=0; read -r pn pg pt <<< "$pr"
-    if [ $((w - shown)) -ge 5 ] && [ "${{pt:-0}}" -gt 0 ]; then shown=$w; echo "   电脑本机下载中：$pn $(( pg * 100 / pt ))%（$(( pg >> 20 )) / $(( pt >> 20 )) MB）"; fi
-  else
-    still=$((still+1)); [ -z "$pr" ] && [ $w -ge 90 ] && break; [ $still -ge 30 ] && [ -n "$pr" ] && break
-  fi
-done
-if [ -f "$P/.done" ] && ls "$P"/*.tgz >/dev/null 2>&1; then
-  for t in "$P"/*.tgz; do npm cache add "$t" >/dev/null 2>&1 && echo "   已放入缓存：$(basename "$t")"; done
-else
-  echo "   电脑本机没下好（$(cat "$P/.error" 2>/dev/null || echo 超时)），直接经代理下载"
-fi
-rm -f "$HOME/.cache/easycc/pkg-requests/{id}.json"
 echo "==> npm install -g {pkg}"
 npm install -g {pkg} --prefer-offline --no-fund --no-audit --loglevel=http || {{
   echo "==> 官方源失败，改用国内镜像源重试"

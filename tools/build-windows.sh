@@ -16,6 +16,9 @@ P="$WORK/$NAME"; mkdir -p "$P/app"
 say() { echo "==> $*"; }
 
 say "WSL 发行版：Alpine $ALPINE + Docker + Python"
+if [ -n "${WSL_TGZ:-}" ]; then
+  cp "$WSL_TGZ" "$P/easycc-wsl.tar.gz"
+else
 REL="$(curl -fsSL "$MIRROR/v$ALPINE/releases/x86_64/latest-releases.yaml" | awk '/file: alpine-minirootfs/{print $2; exit}')"
 curl -fsSL -o mini.tgz "$MIRROR/v$ALPINE/releases/x86_64/$REL"
 APKS="$(curl -fsSL "$MIRROR/v$ALPINE/main/$(uname -m)/" | grep -o 'apk-tools-static-[^"]*\.apk' | head -1)"
@@ -46,12 +49,17 @@ echo "nameserver 223.5.5.5" > root/etc/resolv.conf
 rm -rf root/usr/share/man root/usr/share/doc
 # 发行版里的文件属主统一成 root（在普通用户下做的）
 tar --numeric-owner --owner=0 --group=0 -C root -czf "$P/easycc-wsl.tar.gz" .
+fi
+mkdir -p "$P/bin"
+cp "$HERE/dist/bin/linux-amd64" "$P/bin/easycc-gateway"
 say "发行版 $(du -h "$P/easycc-wsl.tar.gz" | cut -f1)"
 
 say "easyCC 程序（在 WSL 里运行）"
 cp "$HERE/easycc" "$HERE/VERSION" "$P/app/"
 cp -R "$HERE/manager" "$P/app/manager"; rm -rf "$P/app/manager/macos" "$P/app/manager/linux" "$P/app/manager/__pycache__"
-cp -R "$HERE/image" "$P/app/image"; rm -rf "$P/app/image/vendor"/*   # 不带任何大文件：系统、软件、mihomo 都在构建时从国内镜像站下载
+cp -R "$HERE/image" "$P/app/image"; rm -rf "$P/app/image/vendor"/*   # 不带任何大文件：系统、软件 都在构建时从国内镜像站下载
+find "$P/app" -type d -name __pycache__ -prune -exec rm -rf {} +
+cp "$HERE/THIRD_PARTY_NOTICES" "$P/app/"
 mkdir -p "$P/app/tools"; cp "$HERE/tools/oci-fetch.py" "$HERE/tools/oci-to-docker.py" "$HERE/tools/base-image.py" "$P/app/tools/"
 
 say "Windows 启动器"
@@ -81,7 +89,9 @@ if (-not ($list -match "^$Distro$")) {
 $app = (& wsl.exe -d $Distro -- wslpath -a ((Join-Path $Here "app") -replace "\\", "/")).Trim()
 $whome = (& wsl.exe -d $Distro -- wslpath -a ($env:USERPROFILE -replace "\\", "/")).Trim()
 & wsl.exe -d $Distro -u root -- /sbin/easycc-wsl-boot
-$psi = New-Object System.Diagnostics.ProcessStartInfo "wsl.exe", "-d $Distro -u root -- env EASYCC_HOME=$whome/.easycc EASYCC_WSL=1 HOME=/root python3 -I $app/manager/cbox_manager.py --no-open"
+& wsl.exe -d $Distro -u root -- install -m 755 "$app/../bin/easycc-gateway" /usr/local/bin/easycc-gateway
+if ($LASTEXITCODE -ne 0) { Say "网卡组件安装失败"; exit 1 }
+$psi = New-Object System.Diagnostics.ProcessStartInfo "wsl.exe", "-d $Distro -u root -- env `"EASYCC_HOME=$whome/.easycc`" EASYCC_WSL=1 HOME=/root python3 -I `"$app/manager/cbox_manager.py`" --no-open"
 $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
 $p = [System.Diagnostics.Process]::Start($psi)
 $url = $null

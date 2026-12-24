@@ -1,5 +1,5 @@
 #!/bin/bash
-# 环境浏览器（Firefox 或 Chrome，按环境设置；走环境的代理出口，时区 / 语言与出口一致）
+# 环境浏览器（Firefox 或 Chrome，按环境设置；时区 / 语言与出口一致）
 #   cbox-browser [网址...]   已开着就在新标签页打开，没开就启动；立即返回
 # 也是 ${BROWSER}：claude 登录等程序要打开的链接都会进这里
 export DISPLAY="${DISPLAY:-:1}"

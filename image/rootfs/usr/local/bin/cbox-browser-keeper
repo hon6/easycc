@@ -12,7 +12,7 @@ while [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ]; do
   E="$(cbox_engine)"
   if ! pgrep -u "$(id -u)" -f "$(cbox_browser_pat "$E")" >/dev/null; then
     t=$(date +%s)
-    # 每次启动前重新读一遍：出口变了以后时区 / 代理设置是新的（循环本身开着很久，环境变量是旧的）
+    # 每次启动前重新读一遍：出口变了以后时区和语言设置是新的（循环本身开着很久，环境变量是旧的）
     [ -f /etc/profile.d/cbox-env.sh ] && . /etc/profile.d/cbox-env.sh
     echo "[$(date '+%F %T')] 启动 $E（时区 ${TZ:-系统}）" >>"$LOGF"
     pgrep -u "$(id -u)" -f '/usr/lib/firefox/firefox-bin|/opt/google/chrome/chrome( |$)' >/dev/null || cbox_clear_locks

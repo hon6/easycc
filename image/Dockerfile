@@ -1,5 +1,5 @@
 # easycc：专门跑 Claude Code 的隔离网络环境（通用镜像：Docker / Podman / OrbStack / Apple container 都能用）
-# Ubuntu 24.04 + mihomo（唯一出口）+ iptables 防火墙 + Firefox（noVNC 网页桌面）+ sshd + 管理后台 + Kiteline（amd64）
+# Ubuntu 24.04+ iptables 防火墙 + Firefox（noVNC 网页桌面）+ sshd + 管理后台 + Kiteline（amd64）
 # 运行时必须带 --cap-add NET_ADMIN（防火墙装不上会拒绝启动，绝不裸连）
 # 基础镜像：easycc build 会先从国内镜像站下载 Ubuntu 官方底包（tools/base-image.py），载入成 easycc-base:24.04-<架构> 再传进来，
 #           不依赖任何镜像仓库；单独用 docker build 时默认用 Canonical 在 AWS 公共仓库的同一份 Ubuntu
@@ -10,8 +10,6 @@ ARG DEBIAN_FRONTEND=noninteractive
 # 挂载目录的文件属主：Mac 默认 501/20，Linux 一般 1000/1000（easycc build 会自动传本机的）
 ARG HOST_UID=501
 ARG HOST_GID=20
-# mihomo 版本（留空 = 下面固定的 v1.19.33，带官方 SHA-256 校验；改别的版本就不校验，只用于调试）
-ARG MIHOMO_VERSION=
 # Kiteline：auto = 只在 amd64 镜像里装（官方 Linux 版只有 x86_64）；1 = 必须装；0 = 不装
 ARG WITH_KITELINE=auto
 # Kiteline 依赖的 pip 源（留空 = 它默认的清华镜像）
@@ -33,7 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git openssh-client openssh-server vim nano unzip zip ripgrep tmux build-essential \
       python3 python3-pip python3-venv python3-qrcode \
       tigervnc-standalone-server tigervnc-tools novnc websockify openbox xterm \
-      dbus-x11 x11-xserver-utils xdg-utils \
+      dbus-x11 x11-xserver-utils xdg-utils tint2 pcmanfm mousepad galculator xarchiver adwaita-icon-theme lxappearance feh \
       fonts-noto-cjk fonts-noto-color-emoji fonts-dejavu \
  && sed -i 's/^# *\(en_US.UTF-8\)/\1/; s/^# *\(zh_CN.UTF-8\)/\1/' /etc/locale.gen && locale-gen \
  && rm -rf /var/lib/apt/lists/*
@@ -94,33 +92,14 @@ RUN set -eux; case "$(dpkg --print-architecture)" in amd64) n=x64 ;; arm64) n=ar
       --exclude='*/CHANGELOG.md' --exclude='*/README.md' --exclude='*/LICENSE'; \
     rm -f /tmp/node.tar.xz; node -v; npm -v
 
-# mihomo：版本固定，官方文件的 SHA-256 写在这里；先试 GitHub 直连，再试国内常用的 GitHub 加速站（校验对不上就拒绝，不怕被换包）
-ARG MIHOMO_SHA256_AMD64=386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6
-ARG MIHOMO_SHA256_ARM64=ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187
-ARG GITHUB_PROXIES="https://ghfast.top/ https://gh-proxy.com/"
-RUN set -eu; arch="$(dpkg --print-architecture)"; \
-    case "$arch" in amd64) asset=amd64-compatible; want="$MIHOMO_SHA256_AMD64" ;; arm64) asset=arm64; want="$MIHOMO_SHA256_ARM64" ;; *) echo "不支持的架构 $arch"; exit 1 ;; esac; \
-    ver="${MIHOMO_VERSION:-v1.19.33}"; [ "$ver" = v1.19.33 ] || want=""; \
-    f="mihomo-linux-${asset}-${ver}.gz"; url="https://github.com/MetaCubeX/mihomo/releases/download/${ver}/${f}"; ok=""; \
-    if [ -f "/tmp/vendor/$f" ]; then cp "/tmp/vendor/$f" /tmp/m.gz; ok=1; fi; \
-    for p in "" $GITHUB_PROXIES; do \
-      [ -n "$ok" ] && break; echo "下载 mihomo：${p}${url}"; \
-      curl -fsSL --retry 2 -m 180 -o /tmp/m.gz "${p}${url}" || continue; \
-      if [ -z "$want" ] || [ "$(sha256sum /tmp/m.gz | cut -d' ' -f1)" = "$want" ]; then ok=1; else echo "校验不对，换下一个"; fi; \
-    done; \
-    [ -n "$ok" ] || { echo "mihomo 下载失败"; exit 1; }; \
-    [ -z "$want" ] || [ "$(sha256sum /tmp/m.gz | cut -d' ' -f1)" = "$want" ]; \
-    gunzip -c /tmp/m.gz > /usr/local/bin/mihomo; rm -f /tmp/m.gz; chmod 755 /usr/local/bin/mihomo; /usr/local/bin/mihomo -v
-
-# 用户：dev（日常使用，无 sudo，碰不到防火墙）、mihomo（唯一允许出网的身份）；需要 root 时从主机用 easycc root
+# 用户：dev（日常使用，无 sudo，碰不到防火墙）；需要 root 时从主机用 easycc root
 RUN set -eux; \
     userdel -r ubuntu 2>/dev/null || true; \
     getent group "${HOST_GID}" >/dev/null || groupadd -g "${HOST_GID}" devgrp; \
     useradd -m -s /bin/bash -u "${HOST_UID}" -g "${HOST_GID}" dev; \
     usermod -p '*' dev; \
-    useradd -r -s /usr/sbin/nologin -M mihomo; \
     rm -f /etc/ssh/ssh_host_*; \
-    mkdir -p /projects /etc/mihomo /etc/cbox /run/cbox; chown dev:"${HOST_GID}" /projects; ln -s /projects /workspace; \
+    mkdir -p /projects /etc/cbox /run/cbox; chown dev:"${HOST_GID}" /projects; ln -s /projects /workspace; \
     cp -a /home/dev /opt/dev-skel
 
 # Kiteline 电脑端（无界面模式），装到 /opt/kiteline，按官网公布的 SHA-256 校验
@@ -147,8 +126,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends x11-apps netpbm
 
 COPY rootfs/ /
 RUN rm -rf /tmp/vendor
-# 系统里只留英文 locale（浏览器、桌面不带任何中文 / 中国相关的语言设置；中文字体 Noto CJK 保留，网页里的中日韩文字照常显示）
-RUN sed -i 's/^zh_CN.UTF-8/# zh_CN.UTF-8/' /etc/locale.gen && locale-gen && ! locale -a | grep -qi zh
 # 环境桌面里浏览器（Firefox / Chrome）一打开就最大化、无边框：打开桌面看到的就是一个浏览器
 RUN chmod 755 /usr/local/sbin/* /usr/local/bin/cbox-* /usr/local/bin/easycc-env \
  && ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html \

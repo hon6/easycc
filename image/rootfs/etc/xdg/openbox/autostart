@@ -1,2 +1,5 @@
 xsetroot -solid '#2e3440' &
 [ "${CBOX_AUTOSTART_BROWSER:-1}" = 1 ] && setsid /usr/local/bin/cbox-browser-keeper &
+if [ "${HOME_DESKTOP:-0}" = 1 ] && command -v tint2 >/dev/null; then
+  /usr/local/bin/cbox-desktop &
+fi

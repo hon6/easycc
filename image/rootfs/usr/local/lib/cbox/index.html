@@ -301,19 +301,9 @@ a{color:var(--fg);text-decoration:underline;text-decoration-color:rgba(255,255,2
 </div></div>
 
 <div class="wrap">
-  <!-- 链路图：容器 → 防火墙 → mihomo → 上游代理 → 出口 -->
-  <div class="path" id="path">
-    <div class="node" id="n1"><div class="k">CONTAINER</div><div class="v" id="n1v">ubuntu</div></div><div class="link"></div>
-    <div class="node ok" id="n2"><div class="k">FIREWALL</div><div class="v">DROP 直连</div></div><div class="link" id="l2"></div>
-    <div class="node" id="n3"><div class="k">MIHOMO</div><div class="v" id="n3v">:7890</div></div><div class="link" id="l3"></div>
-    <div class="node" id="n4"><div class="k">UPSTREAM</div><div class="v" id="n4v">—</div></div><div class="link" id="l4"></div>
-    <div class="node exit" id="n5"><div class="k">EXIT</div><div class="v" id="n5v">—</div></div>
-  </div>
-
   <div class="tabs" id="tabs">
     <button class="tab on" data-t="ov">总览</button>
     <button class="tab" data-t="ag">Agent</button>
-    <button class="tab" data-t="net">网络与代理</button>
     <button class="tab" data-t="proj">项目目录</button>
     <button class="tab" data-t="kl">手机 · Kiteline</button>
     <button class="tab" data-t="mt">维护</button>
@@ -328,11 +318,8 @@ a{color:var(--fg);text-decoration:underline;text-decoration-color:rgba(255,255,2
       <div class="kv">
         <div>时区</div><div id="tz">—</div>
         <div>浏览器语言</div><div id="lang">—</div>
-        <div>上游代理</div><div id="proxy">—</div>
-        <div>直连外网</div><div class="c-ok">BLOCKED</div>
         <div>最近应用</div><div id="applied">—</div>
       </div>
-      <div class="row"><button class="btn" onclick="go('net')">修改代理</button><button class="btn" onclick="testProxy()">测试连通</button></div>
     </div>
 
     <div class="panel s7">
@@ -357,16 +344,6 @@ a{color:var(--fg);text-decoration:underline;text-decoration-color:rgba(255,255,2
     </div>
 
     <div class="panel s12">
-      <div class="ph"><h3>访问本机</h3><span class="tag c-mute" id="haTag">未授权</span><span class="spacer"></span>
-        <button class="btn pri" id="haBtn" onclick="toggleHost()">一键授权访问本机</button></div>
-      <div class="hint" id="haDesc">授权后，环境里的 Agent / 浏览器访问 <span class="mono c-info">host.internal:端口</span> 就是你电脑本机的 <span class="mono">localhost:端口</span>；电脑上的本地证书（mkcert、钥匙串里自己装的根证书）会自动导入，访问本机的 HTTPS 不报证书错误。不授权时环境完全访问不到本机。</div>
-      <div class="kv" id="haInfo" style="display:none"></div>
-      <div class="row" id="haSshRow" style="display:none;margin-top:12px;padding-top:12px;border-top:1px dashed var(--line)">
-        <div style="flex:1"><b>允许 SSH 控制本机</b><div class="hint">环境里 <span class="mono c-info">ssh host</span> 直接登录你的电脑、能执行命令（用专用密钥，撤销即作废）。权限很大，只在需要时打开。</div></div>
-        <button class="btn" id="haSshBtn" onclick="toggleSsh()">允许</button></div>
-    </div>
-
-    <div class="panel s12">
       <div class="ph"><h3>快速开始</h3></div>
       <div class="qa">
         <div><h4>① 运行 Claude Code</h4><div class="hint">首次运行按提示登录，授权页在容器浏览器里打开。</div><div class="cmd" data-c="easycc claude {inst}"></div></div>
@@ -376,38 +353,6 @@ a{color:var(--fg);text-decoration:underline;text-decoration-color:rgba(255,255,2
         <div><h4>③ VS Code / Cursor</h4><div class="hint">Remote-SSH 选主机 <span class="mono c-info">easycc-<span class="instN"></span></span></div><div class="cmd" data-c="easycc code {inst}"></div></div>
         <div><h4>④ 当前项目</h4><div class="hint mono" id="ovProj" style="overflow-wrap:anywhere">—</div><div class="row" style="margin-top:6px"><button class="btn" onclick="go('proj')">选择项目</button></div></div>
       </div>
-    </div>
-  </div></section>
-
-  <!-- ===== 网络与代理 ===== -->
-  <section class="page" id="p-net"><div class="grid">
-    <div class="panel s7">
-      <div class="ph"><h3>上游代理</h3><span class="hint">改完先测试，再保存应用；新代理不通会自动恢复原配置</span></div>
-      <div class="seg" id="ptype"><button data-v="socks5" class="on">SOCKS5</button><button data-v="http">HTTP</button></div>
-      <div class="fgrid">
-        <div><label class="f">服务器地址（IP 或域名）</label><input class="in" id="fHost" placeholder="1.2.3.4" autocomplete="off" spellcheck="false"></div>
-        <div><label class="f">端口</label><input class="in" id="fPort" placeholder="1080" inputmode="numeric"></div>
-        <div><label class="f">用户名</label><input class="in" id="fUser" autocomplete="off" spellcheck="false"></div>
-        <div><label class="f">密码</label><input class="in" id="fPass" type="password" autocomplete="new-password"></div>
-      </div>
-      <div class="row" style="margin-top:6px"><span class="hint">或粘贴整串地址：</span><input class="in" id="fUrl" style="flex:1;min-width:220px" placeholder="socks5://user:pass@1.2.3.4:1080"></div>
-      <div class="row" style="margin-top:6px"><span class="hint">中转代理（可选）：</span><input class="in" id="fRelay" style="flex:1;min-width:220px" placeholder="留空 = 直连上面的代理；填了 = 链式代理：环境 → 中转 → 上面的代理（落地）" autocomplete="off" spellcheck="false"></div>
-      <div class="hint" style="margin-top:4px">落地节点（如住宅 IP）直连不稳定，或「DNS 出口」检查提示解析服务器不在出口国家时，用链式代理：域名会在落地节点那边解析。</div>
-      <details id="adv"><summary>高级：出口规则、时区、语言</summary>
-        <div class="fgrid">
-          <div><label class="f">固定出口 IP（填了就必须是这个 IP，否则断网）</label><input class="in" id="fExpect" placeholder="留空 = 动态 IP，按下面的范围"></div>
-          <div><label class="f">动态 IP 允许变化的范围（超出即断网）</label><div class="seg" id="fRule"><button data-v="country" class="on">同一国家</button><button data-v="region">同一州省</button><button data-v="city">同一城市</button><button data-v="any">不限</button></div></div>
-          <div><label class="f">时区（留空 = 跟随出口 IP）</label><input class="in" id="fTz" placeholder="自动" list="tzs"></div>
-          <div><label class="f">浏览器语言（留空 = 跟随出口国家）</label><input class="in" id="fLang" placeholder="自动，如 en-US, en"></div>
-        </div>
-        <datalist id="tzs"><option>America/Los_Angeles<option>America/New_York<option>America/Chicago<option>Europe/London<option>Europe/Berlin<option>Asia/Tokyo<option>Asia/Singapore<option>Asia/Hong_Kong<option>Asia/Seoul<option>Australia/Sydney</datalist>
-      </details>
-      <div class="row"><button class="btn" id="btnT" onclick="testNew()">测试这个代理</button><button class="btn pri" id="btnA" onclick="applyNew()">保存并应用</button><span class="hint" id="formMsg"></span></div>
-    </div>
-    <div class="panel s5">
-      <div class="ph"><h3>连通实测</h3><span class="tag c-mute" id="probeTag">—</span></div>
-      <div class="hint" id="probeHint" style="margin-bottom:12px">绕过 mihomo 直接按协议逐步握手，失败时指出卡在哪一步</div>
-      <ul class="tl" id="probe"></ul>
     </div>
   </div></section>
 
@@ -460,7 +405,7 @@ a{color:var(--fg);text-decoration:underline;text-decoration-color:rgba(255,255,2
     <div class="panel s12">
       <div class="ph"><h3>一键重置</h3><span class="hint">项目目录任何时候都不会被动</span></div>
       <div class="rs">
-        <div class="rcard"><h4>重新连接网络</h4><p class="hint">重启 mihomo，重新自检出口 IP、时区和语言。</p><button class="btn" onclick="doReset('network','重新连接网络并自检？')">重连</button></div>
+        <div class="rcard"><h4>重新连接网络</h4><p class="hint">重新自检出口 IP、时区和语言。</p><button class="btn" onclick="doReset('network','重新连接网络并自检？')">重连</button></div>
         <div class="rcard"><h4>清空浏览器</h4><p class="hint">删除容器浏览器的登录状态、Cookie、历史和缓存。</p><button class="btn" onclick="doReset('browser','清空容器浏览器的全部数据？')">清空</button></div>
         <div class="rcard"><h4>卸载所有 Agent</h4><p class="hint">删除装过的 Claude Code、Codex、Gemini CLI 等程序（登录数据另外清）。</p><button class="btn" onclick="doReset('agents','卸载环境里所有的 agent？')">卸载</button></div>
         <div class="rcard"><h4>退出 Claude 登录</h4><p class="hint">清空 Claude Code 的登录、设置和本地对话记录，程序保留。</p><button class="btn" onclick="doReset('claude','退出 Claude Code 登录并清空它的本地数据？')">退出</button></div>
@@ -486,7 +431,7 @@ a{color:var(--fg);text-decoration:underline;text-decoration-color:rgba(255,255,2
 
 <script>
 const $=id=>document.getElementById(id);
-let S={},CFG={},ptype="socks5",klTimer=null,klExpiry=0,klTotal=600000,projPath="";
+let S={},klTimer=null,klExpiry=0,klTotal=600000,projPath="";
 function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
 function toast(t){const e=$("toast");e.textContent=t;e.classList.add("on");clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove("on"),2200)}
 async function api(path,body){
@@ -498,7 +443,7 @@ function busy(btn,on,text){if(!btn)return;if(on){btn._t=btn.innerHTML;btn.innerH
 function flag(cc){return cc&&cc.length===2?String.fromCodePoint(...[...cc.toUpperCase()].map(c=>127397+c.charCodeAt(0)))+" ":""}
 function go(t){document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on",b.dataset.t===t));document.querySelectorAll(".page").forEach(p=>p.classList.toggle("on",p.id==="p-"+t));
   try{localStorage.setItem("cbox-tab",t)}catch(e){}
-  if(t==="ag")loadAgents(false);if(t==="proj")loadProjects(projPath);if(t==="kl")loadKiteline(false);if(t==="net"&&!CFG.loaded)loadConfig()}
+  if(t==="ag")loadAgents(false);if(t==="proj")loadProjects(projPath);if(t==="kl")loadKiteline(false);}
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>go(b.dataset.t));
 
 
@@ -538,19 +483,15 @@ async function loadStatus(){
   $("inst").textContent=n;document.querySelectorAll(".instN").forEach(e=>e.textContent=n);
   document.querySelectorAll(".cmd").forEach(e=>e.textContent=e.dataset.c.replaceAll("{inst}",n));
   $("ip").textContent=S.exitIP||"—";$("loc").textContent=(flag(S.country)+(S.location||""))||"—";
-  $("tz").textContent=S.timezone||"—";$("lang").textContent=S.acceptLanguage||"—";$("proxy").textContent=S.proxy||"—";
+  $("tz").textContent=S.timezone||"—";$("lang").textContent=S.acceptLanguage||"—";
   $("applied").textContent=S.applied||S.started||"—";$("tzc").textContent=S.timezone||"";
-  $("n1v").textContent=S.hostname||"ubuntu";$("n3v").textContent=S.mihomo?":7890 运行中":"已停止";
-  $("n4v").textContent=(S.proxy||"—").replace(/^[a-z0-9]+:\/\/([^@]*@)?/,"");$("n5v").textContent=S.exitIP?(flag(S.country)+S.exitIP):"—";
   const kill=S.killswitch||String(S.state).startsWith("KILL"),fail=String(S.state).startsWith("FAILED");
-  $("n3").className="node "+(S.mihomo?"ok":"bad");$("n4").className="node "+(kill||!S.mihomo?"bad":"ok");
-  ["l3","l4"].forEach(id=>$(id).classList.toggle("off",!S.mihomo||kill));$("l2").classList.toggle("off",!S.mihomo);
   const G=S.gate||{};renderGate(G);
   let cls="c-ok",t="SECURE · 出口受控",tag="正常";
   if(kill){cls="c-bad";t="KILLSWITCH · 已断网";tag="已断网"}else if(fail){cls="c-bad";t="FAILED";tag="启动失败"}
   else if(G.paused){cls="c-warn";t="PAUSED · 外网已暂停";tag="已暂停"}
   else if(S.state==="running"&&G.open===false){cls="c-bad";t="OFFLINE · 检查未通过";tag="外网关闭"}
-  else if(!S.mihomo){cls="c-bad";t="MIHOMO DOWN";tag="mihomo 未运行"}else if(S.state!=="running"){cls="c-info";t="STARTING";tag="启动中"}
+else if(S.state!=="running"){cls="c-info";t="STARTING";tag="启动中"}
   $("live").className="chip "+cls;$("liveT").textContent=t;$("netTag").className="tag "+cls;$("netTag").textContent=tag;
   $("vncPw").textContent=S.vncPassword?"VNC 密码 "+S.vncPassword:"";
   const proj="/projects/"+(S.project||"");$("ovProj").textContent=(S.hostRoot?S.hostRoot.replace(/\/$/,"")+(S.project?"/"+S.project:""):proj);
@@ -607,49 +548,6 @@ async function checkEnv(){
   busy(b,false);
 }
 
-/* ---------- 代理 ---------- */
-document.querySelectorAll("#ptype button").forEach(b=>b.onclick=()=>setType(b.dataset.v));
-let xrule="country";
-document.querySelectorAll("#fRule button").forEach(b=>b.onclick=()=>setRule(b.dataset.v));
-function setRule(v){xrule=v;document.querySelectorAll("#fRule button").forEach(x=>x.classList.toggle("on",x.dataset.v===v))}
-function setType(v){ptype=v;document.querySelectorAll("#ptype button").forEach(x=>x.classList.toggle("on",x.dataset.v===v))}
-async function loadConfig(){
-  CFG=await api("/api/config");CFG.loaded=true;
-  setType(CFG.type||"socks5");$("fHost").value=CFG.host||"";$("fPort").value=CFG.port||"";$("fUser").value=CFG.user||"";
-  $("fPass").value="";$("fPass").placeholder=CFG.hasPass?"•••••• 不改就留空":"";
-  $("fRelay").value=CFG.relay||"";$("fExpect").value=CFG.expectIP||"";$("fTz").value=CFG.tzOverride||"";$("fLang").value=CFG.acceptLanguage||"";setRule(CFG.exitRule||"country");
-  if(CFG.expectIP||CFG.tzOverride||CFG.acceptLanguage||(CFG.exitRule&&CFG.exitRule!=="country"))$("adv").open=true;
-}
-$("fUrl").addEventListener("change",()=>{
-  try{const v=$("fUrl").value.trim();if(!v)return;const u=new URL(v.includes("://")?v:"socks5://"+v);
-    setType(u.protocol.startsWith("http")?"http":"socks5");$("fHost").value=u.hostname;$("fPort").value=u.port||"1080";
-    $("fUser").value=decodeURIComponent(u.username);$("fPass").value=decodeURIComponent(u.password);$("fUrl").value="";toast("已填入")}
-  catch(e){toast("地址格式不对")}
-});
-function form(){return{type:ptype,host:$("fHost").value.trim(),port:$("fPort").value.trim(),user:$("fUser").value,pass:$("fPass").value,keepPass:true,
-  expectIP:$("fExpect").value.trim(),tzOverride:$("fTz").value.trim(),acceptLanguage:$("fLang").value.trim(),exitRule:xrule,relay:$("fRelay").value.trim()}}
-function renderProbe(r,title){
-  $("probe").innerHTML=(r.steps||[]).map(s=>`<li class="${s.ok?"ok":"bad"}"><div class="t"><b>${esc(s.name)}</b><span class="ms">${s.ms!=null?s.ms+" ms":""}</span></div><div class="hint">${esc(s.detail)}</div></li>`).join("")+
-    (r.delay!==undefined?`<li class="${r.delay?"ok":"bad"}"><div class="t"><b>mihomo 延迟</b><span class="ms">${r.delay?r.delay+" ms":"—"}</span></div><div class="hint">经 mihomo 访问 Google 204</div></li>`:"");
-  $("probeTag").className="tag "+(r.ok?"c-ok":"c-bad");$("probeTag").textContent=r.ok?"可用":"不可用";
-  $("probeHint").textContent=title+(r.ok?"：代理可用"+(r.ip?"，出口 "+r.ip:""):"：卡在标红的那一步");
-}
-async function testProxy(){go("net");$("probeHint").innerHTML='<span class="spin"></span> 正在测试当前代理…';$("probe").innerHTML="";
-  try{renderProbe(await api("/api/check/proxy",{}),"当前代理")}catch(e){$("probeHint").textContent="测试出错"}}
-async function testNew(){
-  const b=$("btnT");busy(b,true,"测试中");$("probeHint").innerHTML='<span class="spin"></span> 正在测试填写的代理…';$("probe").innerHTML="";
-  try{renderProbe(await api("/api/proxy/test",form()),"填写的代理")}catch(e){$("probeHint").textContent="测试出错"}
-  busy(b,false);
-}
-async function applyNew(){
-  if(!confirm("保存并应用新的代理设置？应用时网络会短暂中断；新代理不通会自动恢复原配置。"))return;
-  const b=$("btnA");busy(b,true,"应用中");$("formMsg").textContent="";
-  try{const r=await api("/api/proxy/apply",form());$("formMsg").innerHTML=`<span class="${r.ok?"c-ok":"c-bad"}">${r.ok?"✓":"✗"} ${esc(r.message)}</span>`;toast(r.message);
-    if(r.ok){CFG.loaded=false;await loadConfig();await loadStatus();checkEnv()}}
-  catch(e){$("formMsg").textContent="应用出错"}
-  busy(b,false);
-}
-
 /* ---------- 项目 ---------- */
 async function loadProjects(path){
   const r=await api("/api/projects?path="+encodeURIComponent(path||""));
@@ -694,7 +592,7 @@ async function loadKiteline(renew){
       <div>版本</div><div>Kiteline ${esc(k.version)} · 会话 ${k.sessions}</div><div>在线设备</div><div>${online} / ${devs.length}</div>
       <div>更新</div><div>${klUpdHTML(k.update)}</div></div>
     ${devs.length?`<ul class="checks" style="margin-top:12px">${devs.map(d=>`<li><span class="dot d-${d.online?"pass":"idle"}"></span><span>${esc(d.name)}</span><span class="hint">${d.online?"在线":"离线"}${d.via?" · "+esc(d.via):""}</span></li>`).join("")}</ul>`:""}
-    <div class="hint" style="margin-top:12px">容器不在你的局域网里，手机经 Kiteline 远程连接（中继）连进来，同样走这里的代理出口。${k.remoteEnabled===false?'<span class="c-warn">远程连接未开启，手机连不进容器。</span>':""}</div>`;
+    <div class="hint" style="margin-top:12px">容器不在你的局域网里，手机经 Kiteline 远程连接（中继）连进来，使用相同网卡出口。${k.remoteEnabled===false?'<span class="c-warn">远程连接未开启，手机连不进容器。</span>':""}</div>`;
   klExpiry=k.expiry||0;klTotal=Math.max(60000,klExpiry-Date.now());if(!klTimer&&klExpiry)klTimer=setInterval(tick,1000);tick();
 }
 
@@ -725,30 +623,6 @@ async function openInEnv(){
   const r=await api("/api/browser/open",{url:u});toast(r.message);if(r.ok){$("openUrl").value="";openDesktop()}
 }
 document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.id==="openUrl")openInEnv()});
-let HA={};
-async function loadHost(){
-  try{HA=await api("/api/hostaccess")}catch(e){return}
-  const on=HA.enabled;$("haTag").className="tag "+(on?"c-ok":"c-mute");$("haTag").textContent=on?(HA.ssh?"已授权 · 含 SSH":"已授权"):"未授权";
-  $("haBtn").textContent=on?"撤销授权":"一键授权访问本机";$("haBtn").className=on?"btn":"btn pri";
-  $("haInfo").style.display=on?"":"none";$("haSshRow").style.display=on?"flex":"none";
-  $("haSshBtn").textContent=HA.ssh?"撤销 SSH":"允许";$("haSshBtn").className=HA.ssh?"btn":"btn danger";
-  if(on)$("haInfo").innerHTML=`<div>本机地址</div><div>host.internal（${esc(HA.hostIP)}）${HA.hostOS?" · "+esc(HA.hostOS):""}</div>
-    <div>用法</div><div>http://host.internal:3000 → 电脑本机 localhost:3000</div>
-    <div>本地证书</div><div>${(HA.certs||[]).length} 张已导入（系统、浏览器、Node、Python 都认）</div>
-    ${HA.ssh?`<div>SSH</div><div>ssh host　（本机用户 ${esc(HA.hostUser||"")}）</div>`:""}`;
-}
-async function toggleHost(){
-  const on=!HA.enabled;
-  if(on&&!confirm("授权这个环境访问你电脑本机上的服务（localhost 上的端口）？随时可以撤销。"))return;
-  const b=$("haBtn");b.disabled=true;b.innerHTML='<span class="spin"></span> 处理中';
-  try{const r=await api("/api/hostaccess",{access:on});toast(r.message)}finally{b.disabled=false;loadHost()}
-}
-async function toggleSsh(){
-  const on=!HA.ssh;
-  if(on&&!confirm("允许环境里的程序（包括 Agent）用 SSH 登录你的电脑并执行命令？这个权限很大，只在需要时打开，用完记得撤销。"))return;
-  const b=$("haSshBtn");b.disabled=true;
-  try{const r=await api("/api/hostaccess",{ssh:on});toast(r.message)}finally{b.disabled=false;loadHost()}
-}
 async function doReset(scope,q){
   if(!confirm(q))return;
   $("resetMsg").innerHTML='<span class="spin"></span> 处理中…';document.querySelectorAll(".rcard .btn").forEach(b=>b.disabled=true);
@@ -758,9 +632,9 @@ async function doReset(scope,q){
 }
 document.addEventListener("click",e=>{const c=e.target.closest(".cmd");if(c&&navigator.clipboard)navigator.clipboard.writeText(c.textContent).then(()=>toast("已复制命令"))});
 fetch("/api/appstore-qr.svg").then(r=>r.text()).then(t=>{$("asQR").innerHTML=t});
-loadStatus().then(()=>{tickClock();checkEnv()});loadHost();
+loadStatus().then(()=>{tickClock();checkEnv()});
 let tab=location.hash.slice(1);if(!tab){try{tab=localStorage.getItem("cbox-tab")||"ov"}catch(e){tab="ov"}}
-if(!["ov","ag","net","proj","kl","mt"].includes(tab))tab="ov";if(tab!=="ov")go(tab);
+if(!["ov","ag","proj","kl","mt"].includes(tab))tab="ov";if(tab!=="ov")go(tab);
 setInterval(loadStatus,30000);
 </script>
 </body>

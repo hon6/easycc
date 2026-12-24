@@ -28,7 +28,9 @@ final class OpenExternal: NSObject, WKScriptMessageHandler {
 // 环境浏览器里复制的内容 → 电脑剪贴板
 final class ClipOut: NSObject, WKScriptMessageHandler {
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-        guard let s = m.body as? String else { return }
+        guard let s = m.body as? String, !s.isEmpty, m.frameInfo.isMainFrame,
+              let view = m.webView, view.window?.isKeyWindow == true,
+              view.url?.host == "127.0.0.1", view.url?.path == "/easycc.html" else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
     }
@@ -197,11 +199,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        applog("加载失败 \(webView.url?.absoluteString ?? ""): \(error.localizedDescription)")
+        applog("加载失败 \(webView.url?.path ?? ""): \(error.localizedDescription)")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        applog("打不开 \(webView.url?.absoluteString ?? ""): \(error.localizedDescription)")
+        applog("打不开 \(webView.url?.path ?? ""): \(error.localizedDescription)")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -281,11 +283,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
         edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        for (label, key) in [("剪切", "x"), ("拷贝", "c"), ("全选", "a")] {
+            let item = edit.addItem(withTitle: label, action: #selector(smartEdit(_:)), keyEquivalent: key)
+            item.target = self
+        }
         let pasteItem = edit.addItem(withTitle: "粘贴", action: #selector(smartPaste(_:)), keyEquivalent: "v")
         pasteItem.target = self
-        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
         editItem.submenu = edit
         let viewItem = NSMenuItem(); main.addItem(viewItem)
         let view = NSMenu(title: "显示")
@@ -301,8 +305,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
     }
 
     // ⌘V：环境浏览器窗口里，把电脑剪贴板送进环境再按 Ctrl+V；其它窗口照常粘贴
+    @objc func smartEdit(_ sender: NSMenuItem) {
+        let key = sender.keyEquivalent
+        guard ["a","c","x"].contains(key) else { return }
+        if let wv = NSApp.keyWindow?.contentView as? WKWebView, wv.url?.host == "127.0.0.1", wv.url?.path == "/easycc.html" {
+            wv.evaluateJavaScript("window.easyccShortcut?.('\(key)')", completionHandler: nil)
+            return
+        }
+        let action = key == "c" ? #selector(NSText.copy(_:)) : key == "x" ? #selector(NSText.cut(_:)) : #selector(NSText.selectAll(_:))
+        NSApp.sendAction(action, to: nil, from: sender)
+    }
+
     @objc func smartPaste(_ sender: Any?) {
-        if let wv = NSApp.keyWindow?.contentView as? WKWebView, wv.url?.path.hasSuffix("/easycc.html") == true {
+        if let wv = NSApp.keyWindow?.contentView as? WKWebView, wv.url?.host == "127.0.0.1", wv.url?.path == "/easycc.html" {
             let text = NSPasteboard.general.string(forType: .string) ?? ""
             let js = (try? String(data: JSONSerialization.data(withJSONObject: [text]), encoding: .utf8)) ?? "[\"\"]"
             wv.evaluateJavaScript("window.easyccPaste && window.easyccPaste(\(js)[0])", completionHandler: nil)

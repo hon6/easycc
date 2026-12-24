@@ -48,7 +48,7 @@ EOF"
 gate_state="未知"; gate_reason=""
 if [ -r "$RUN/gate.json" ]; then
   if [ -e "$RUN/paused" ]; then gate_state="用户手动暂停"
-  elif jq -e '.open' "$RUN/gate.json" >/dev/null 2>&1; then gate_state="已放行（经代理出口）"
+  elif jq -e '.open' "$RUN/gate.json" >/dev/null 2>&1; then gate_state="已放行"
   else gate_state="关闭"; gate_reason="$(jq -r '.reason // empty' "$RUN/gate.json")"; fi
 fi
 country="$(sed -n 's/^COUNTRY=//p' "$RUN/status.env" 2>/dev/null)"
@@ -81,7 +81,7 @@ fi
 if [ "$access" = 1 ]; then
   echo "- 访问电脑：已授权，host.internal:端口 = 电脑上的 localhost:端口"
 else
-  echo "- 访问电脑：未授权（用户可在 easyCC 环境后台「总览 → 访问本机」打开）"
+  echo "- 访问电脑：未授权"
 fi
 if [ "$ssh_on" = 1 ]; then
   echo "- SSH 控制本机：${ssh_ok}"
@@ -95,5 +95,5 @@ if [ -n "$ports" ] || [ "$autofwd" = 1 ]; then
 fi
 echo "- 外网：${gate_state}${country:+（出口国家 ${country}）}${gate_reason:+；原因：$gate_reason}"
 [ "$gate_state" = 关闭 ] && echo "  → 这是 easyCC 为保护账号故意关的，请用户到环境后台「联网检查」处理，不要尝试绕过"
-echo "- 权限：用户 dev，没有 sudo；网络只能经代理出去，不要改代理或防火墙"
+echo "- 权限：用户 dev，没有 sudo；不要改网卡或防火墙"
 echo "- 环境自带：$(for c in git node python3 rg jq tmux; do v="$($c --version 2>/dev/null | head -1 | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)"; [ -n "$v" ] && printf '%s %s，' "$c" "$v"; done | sed 's/，$//')"

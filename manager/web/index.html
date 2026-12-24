@@ -640,11 +640,12 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
       <div class="head"><h1 title="集中管理代理，新建环境时直接选用；检测在本机直连代理完成">代理库</h1>
         <input class="in search" id="pq" placeholder="搜索地址、IP、国家、名称">
         <span class="spacer"></span>
+        <button class="btn sm" onclick="$('nodesResult').textContent='';openModal('mImportNodes')">导入订阅</button>
         <button class="btn sm" id="pCheckSel" onclick="checkProxies(true)" disabled>检测选中</button>
         <button class="btn sm" onclick="checkProxies(false)">全部检测</button>
         <button class="btn sm danger" id="pDel" onclick="delProxies()" disabled>删除选中</button></div>
       <div class="content"><div class="tablewrap"><table>
-        <thead><tr><th><input type="checkbox" class="cb" id="pall"></th><th>名称</th><th>类型</th><th>代理地址</th><th>出口</th><th>延迟</th><th>IP 类型</th><th>使用中</th><th style="text-align:right">操作</th></tr></thead>
+        <thead><tr><th><input type="checkbox" class="cb" id="pall"></th><th>名称</th><th>类型</th><th>代理地址</th><th>出口</th><th>握手延迟</th><th title="经代理下载 1 MiB HTTPS 样本">下载速率</th><th>IP 类型</th><th>使用中</th><th style="text-align:right">操作</th></tr></thead>
         <tbody id="pxRows"></tbody></table>
         <div class="empty" id="pxEmpty" style="display:none"><h3>代理库是空的</h3><div>支持批量粘贴：一行一个 socks5://用户:密码@主机:端口，或 主机:端口:用户:密码</div>
           <div style="margin-top:18px"><button class="btn pri" onclick="openModal('mAdd')">添加代理</button></div></div>
@@ -669,11 +670,11 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
       <div class="head"><h1>设置</h1></div>
       <div class="content"><div class="sgrid">
         <div class="card"><h3>容器运行时</h3>
-          <div class="f"><label>使用哪个运行时</label><select class="in" id="sRt"><option value="auto">自动（macOS 26：Apple container；更早的系统：easyCC 虚拟机）</option><option value="container">Apple container（macOS 26）</option><option value="vm">easyCC 虚拟机（macOS 12 起）</option><option value="docker">Docker / OrbStack</option><option value="podman">Podman</option></select></div>
+          <div class="f"><label>使用哪个运行时</label><select class="in" id="sRt"><option value="auto">自动（Mac 使用 easyCC 虚拟机）</option><option value="vm">easyCC 虚拟机（macOS 12 起）</option><option value="docker">Docker / OrbStack</option><option value="podman">Podman</option></select></div>
           <div class="kv"><div>当前</div><div id="sRtNow">—</div><div>状态</div><div id="sRtState">—</div></div>
         </div>
         <div class="card"><h3>资源</h3>
-          <div class="row" style="justify-content:space-between"><span>按负载自动加减 CPU / 内存<br><span class="help">忙的时候最多加到设置值的 2 倍，闲下来收回（Docker / Podman / easyCC 虚拟机；Apple container 不支持运行中调整）</span></span><label class="switch"><input type="checkbox" id="sElastic"><i></i></label></div>
+          <div class="row" style="justify-content:space-between"><span>按负载自动加减 CPU / 内存<br><span class="help">忙的时候最多加到设置值的 2 倍，闲下来收回（Docker / Podman / easyCC 虚拟机）</span></span><label class="switch"><input type="checkbox" id="sElastic"><i></i></label></div>
           <div class="f" style="margin-top:12px"><label>闲置多久自动休眠</label><select class="in" id="sSleep"><option value="0">不休眠</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option></select>
             <div class="help">没有连接、没有 agent 在跑、CPU 也闲着才算闲置。休眠 = 停下环境把内存全部还给电脑（Mac 上虚拟机用过的内存只有停下才还），数据都在；启动、打开或 SSH / VS Code 连接时自动唤醒</div></div>
         </div>
@@ -714,13 +715,16 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
     <div class="dsec on" id="s-base">
       <div class="f" id="kindF"><label>环境类型</label><div class="typecards" id="kindCards">
         <div class="tc on" data-k="dev"><b>开发环境</b><span>Claude Code + 浏览器 + 项目目录，可 SSH / VS Code 连接</span></div>
-        <div class="tc" data-k="browser"><b>浏览器环境</b><span>只用独立浏览器：独立出口 IP、时区语言一致，不需要项目目录</span></div></div></div>
+        <div class="tc" data-k="browser"><b>浏览器环境</b><span>只用独立浏览器：独立出口 IP、时区语言一致，不需要项目目录</span></div>
+        <div class="tc" data-k="desktop" style="grid-column:1/-1"><b>家用桌面</b><span>独立文件夹、任务栏、浏览器、文本编辑器和计算器，默认离线</span></div></div></div>
       <div class="f"><label>环境名称 *</label><input class="in mono" id="eName" placeholder="例如 us-west-1" maxlength="40"><div class="help">字母、数字、- 和 _；也是 SSH 主机名 cbox-名称</div></div>
       <div class="f"><label>分组</label><input class="in" id="eGroup" list="groupList" placeholder="例如 客户 A、美国"><datalist id="groupList"></datalist></div>
       <div class="f"><label>备注</label><textarea class="in" id="eNote" rows="3" placeholder="用途、账号等"></textarea></div>
     </div>
     <div class="dsec" id="s-proxy">
-      <div class="f"><div class="seg" id="pMode"><button data-v="lib" class="on">从代理库选择</button><button data-v="custom">自定义</button></div></div>
+      <div class="f"><label>绑定虚拟网卡 · eth0</label><div class="help">仅通过所选代理出网，掉线时断网。切换代理会重启环境。代理凭据只保存在客户端。</div></div>
+      <label class="row" style="margin-bottom:12px"><input type="checkbox" class="cb" id="eUDP">允许 UDP（仅单跳 SOCKS5，需支持同 IP 中继）</label>
+      <div class="f"><div class="seg" id="pMode"><button data-v="lib" class="on">从代理库选择</button><button data-v="custom">自定义</button><button data-v="offline">离线</button></div></div>
       <div id="pLib"><div class="f"><input class="in search" id="pSearch" placeholder="筛选代理" style="width:100%"></div><div class="plist" id="pPick"></div>
         <div class="help" id="pEmptyHint" style="margin-top:6px;display:none">代理库是空的：切到「自定义」直接填，或先去代理库添加</div></div>
       <div id="pCustom" style="display:none">
@@ -729,8 +733,8 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
         <div class="g2"><div class="f"><label>用户名</label><input class="in mono" id="eUser" autocomplete="off"></div><div class="f"><label>密码</label><input class="in mono" id="ePass" type="password" autocomplete="new-password"></div></div>
         <div class="f"><label>或粘贴整串地址</label><input class="in mono" id="eUrl" placeholder="socks5://user:pass@1.2.3.4:1080"></div>
       </div>
-      <div class="row" style="margin:6px 0 12px"><button class="btn" id="bTest" onclick="testDrawerProxy()">检测代理</button><span class="c-mute" style="font-size:12px">在本机直接连代理，查出口 IP 和所在地</span></div>
-      <div id="testRes"></div>
+      <div class="row" style="margin:6px 0 12px"><button class="btn" id="bTest" onclick="testDrawerProxy()">检测代理</button><span class="c-mute" style="font-size:12px">按所选链路检测，下载 1 MiB 样本</span></div>
+      <p class="help" id="offlineHint" hidden>仅使用本机桌面和文件。网卡没有外网出口，绑定代理后重启生效。</p><div id="testRes"></div>
     </div>
     <div class="dsec" id="s-proj">
       <div class="f"><label>项目目录 *</label><div class="row"><input class="in mono" id="eDir" placeholder="~/code/my-app"><button class="btn" onclick="pickFolder('eDir')">选择…</button></div>
@@ -740,7 +744,7 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
     </div>
     <div class="dsec" id="s-net">
       <div class="f"><label>中转代理（可选，链式代理）</label><input class="in mono" id="eRelay" placeholder="留空 = 直连代理；填了 = 环境 → 中转 → 代理（落地），例如 socks5://用户名:密码@1.2.3.4:1080" autocomplete="off" spellcheck="false">
-        <div class="help">落地节点直连不稳，或联网检查里「DNS 出口」提示解析服务器不在出口国家时使用</div></div>
+        <div class="help">优先使用代理库为落地节点设置的中转。此处仅用于未预设中转的节点。</div></div>
       <div class="g2">
         <div class="f"><label>固定出口 IP</label><input class="in mono" id="eExpect" placeholder="留空 = 动态 IP，按右边的范围"></div>
         <div class="f"><label>动态 IP 允许变化的范围</label><select class="in" id="eRule"><option value="country">同一国家（推荐）</option><option value="region">同一州省</option><option value="city">同一城市</option><option value="any">不限地区</option></select></div>
@@ -775,6 +779,36 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
 </div>
 
 <!-- ===== 弹窗：添加代理 ===== -->
+<div class="modal" id="mNative">
+  <div class="dh"><h2>Mac 屏幕共享</h2></div>
+  <div class="dbody"><p>系统提示时输入这个桌面的 VNC 密码。</p><code id="nativePass"></code></div>
+  <div class="df"><span class="spacer"></span><button class="btn" onclick="closeAll()">完成</button></div>
+</div>
+<div class="modal" id="mImportNodes">
+ <div class="dh"><h2>导入代理</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
+ <div class="dbody">
+  <div class="f"><label>分组</label><input class="in" id="nodesGroup" placeholder="导入"></div>
+  <div class="f"><label>Clash 配置或订阅文件</label><input type="file" class="in" id="nodesFile" accept=".yaml,.yml,.json,.txt"><p class="help">支持 HTTP、SOCKS5 和 Base64 节点列表，最多 2 MiB。只读取节点，不执行规则或脚本。</p></div>
+  <div class="f"><label>或输入 HTTPS 订阅地址</label><input class="in" type="password" autocomplete="off" id="nodesUrl" placeholder="https://…"><p class="help">仅在本机下载一次，地址不会保存在代理库。</p></div>
+  <div class="f"><button class="btn" id="nodesLocal">使用本机 Clash</button><p class="help">添加正在监听的本机端口。可在代理编辑里把它选为中转。其他协议请在 Clash 中选择线路，避免选用 DIRECT。</p></div>
+  <div class="help" id="nodesResult" role="status"></div>
+ </div>
+ <div class="df"><span class="spacer"></span><button class="btn" onclick="closeAll()">完成</button><button class="btn pri" id="nodesSubmit">导入文件或订阅</button></div>
+</div>
+<div class="modal" id="mEditProxy">
+  <div class="dh"><h2>编辑代理</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
+  <div class="dbody">
+    <div class="g2"><div class="f"><label>名称</label><input class="in" id="pxName"></div><div class="f"><label>分组</label><input class="in" id="pxGroup"></div></div>
+    <div class="g3"><div class="f"><label>类型</label><select class="in" id="pxType"><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select></div>
+      <div class="f"><label>服务器地址</label><input class="in" id="pxHost"></div><div class="f"><label>端口</label><input class="in" id="pxPort" type="number" min="1" max="65535"></div></div>
+    <div class="g2"><div class="f"><label>用户名</label><input class="in" id="pxUser" autocomplete="off"></div><div class="f"><label>密码</label><input class="in" type="password" autocomplete="new-password" id="pxPass"></div></div>
+    <label class="row"><input class="cb" id="pxClear" type="checkbox" onchange="$('pxPass').disabled=this.checked">清除已保存的密码</label>
+    <div class="f" style="margin-top:14px"><label>链式代理 · 上游中转</label><select class="in" id="pxRelay"></select>
+    <p class="help">本机 → 中转 → 当前节点 → 目标。链式代理只转发 TCP，节点断开不会改用其他出口。</p></div>
+    <p class="help" id="pxBound"></p>
+  </div>
+  <div class="df"><span class="spacer"></span><button class="btn" onclick="closeAll()">取消</button><button class="btn pri" id="pxSave">保存</button></div>
+</div>
 <div class="modal" id="mAdd">
   <div class="dh"><h2>添加代理</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
   <div class="dbody">
@@ -917,6 +951,7 @@ async function api(path,body){
 }
 function ago(t){if(!t)return"—";const s=Date.now()/1000-t;if(s<60)return"刚刚";if(s<3600)return Math.floor(s/60)+" 分钟前";if(s<86400)return Math.floor(s/3600)+" 小时前";if(s<86400*30)return Math.floor(s/86400)+" 天前";return new Date(t*1000).toLocaleDateString()}
 const ICON={
+  monitor:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="2.5" y="3.5" width="19" height="13" rx="2.5"/><path d="M12 16.5V21M7.5 21h9"/></svg>',
   play:'<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5v14l11-7z"/></svg>',
   stop:'<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>',
   globe:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>',
@@ -1012,25 +1047,26 @@ function renderEnvs(){
     const st=e.status==="busy"?`<span class="st busy"><span class="spin" style="width:9px;height:9px;border-width:1.5px"></span>${esc({start:"启动中",stop:"停止中",restart:"重启中",rm:"删除中","apply-net":"更新网络",project:"切换项目",sleep:"休眠中"}[e.job.kind]||"处理中")}</span>`
       :e.status==="running"?'<span class="st running"><i></i>运行中</span>':e.sleeping?'<span class="st stopped" title="闲置超过设定时间，已停下把内存还给电脑；启动、打开或 SSH / VS Code 连接时自动唤醒"><i></i>休眠中</span>':'<span class="st stopped"><i></i>已停止</span>';
     const run=e.status==="running",busy=e.status==="busy";
-    const ex=e.exit&&e.exit.ip?`<div class="exitip">${chkBtn(e.name)}${flag(e.exit.country)} ${esc(e.exit.ip)}</div><div class="sub2">${esc(e.exit.location||"")}</div>`:`<div class="exitip c-mute">${chkBtn(e.name)}未检测</div>`;
-    const g=e.gate,gl=g&&g.paused?`<div class="sub2" style="color:var(--amber,#fbbf24)" title="管理后台里点「恢复外网」">外网已暂停</div>`:
+    const ex=e.offline?'<span class="c-mute">网卡离线</span>':e.exit&&e.exit.ip?`<div class="exitip">${chkBtn(e.name)}${flag(e.exit.country)} ${esc(e.exit.ip)}</div><div class="sub2">${esc(e.exit.location||"")}</div>`:`<div class="exitip c-mute">${chkBtn(e.name)}未检测</div>`;
+    const g=e.gate,gl=e.offline?"":g&&g.paused?`<div class="sub2" style="color:var(--amber,#fbbf24)" title="管理后台里点「恢复外网」">外网已暂停</div>`:
       g&&!g.open?`<div class="sub2" style="color:var(--red,#f87171)" title="${esc(g.reason||"")}${g.nextIn!=null?"（"+g.nextIn+" 秒后自动重试）":""}">外网关闭：${esc(g.title||"检查未通过")}</div>`:"";
     return `<tr class="${sel.has(e.name)?"sel":""}" data-n="${esc(e.name)}">
       <td><input type="checkbox" class="cb rowcb" ${sel.has(e.name)?"checked":""}></td>
-      <td><div class="nm">${esc(e.name)}<span class="kind ${e.kind==="browser"?"":"dev"}">${e.kind==="browser"?"浏览器":"开发"}</span>${e.hostAccess?`<span class="kind" style="background:rgba(251,191,36,.12);color:var(--amber)" title="已授权访问本机${e.hostSsh?"（含 SSH）":""}">本机${e.hostSsh?"+SSH":""}</span>`:""}</div><div class="note" title="${esc(e.note)}">${esc(e.note)||'<span class="c-mute">—</span>'}</div></td>
+      <td><div class="nm">${esc(e.name)}<span class="kind ${e.kind==="browser"?"":"dev"}">${e.kind==="desktop"?"家用桌面":e.kind==="browser"?"浏览器":"开发"}</span>${e.hostAccess?`<span class="kind" style="background:rgba(251,191,36,.12);color:var(--amber)" title="已授权访问本机${e.hostSsh?"（含 SSH）":""}">本机${e.hostSsh?"+SSH":""}</span>`:""}</div><div class="note" title="${esc(e.note)}">${esc(e.note)||'<span class="c-mute">—</span>'}</div></td>
       <td>${e.group?`<span class="tag">${esc(e.group)}</span>`:'<span class="c-mute">—</span>'}</td>
-      <td title="代理：${esc(e.proxy.type)}://${esc(e.proxy.host)}:${esc(e.proxy.port)}">${ex}${gl}</td>
+      <td title="${e.offline?'网卡离线':esc(e.proxy.type)+'://'+esc(e.proxy.host)+':'+esc(e.proxy.port)}">${ex}${gl}</td>
       <td><div class="path" title="${esc(e.path)}">${esc(e.pathShort||e.path)}</div><div class="tools">
         <button class="pcount${(e.forwards||[]).length?"":" none"}" data-a="ports" title="${(e.forwards||[]).length?e.forwards.map(f=>"localhost:"+f.host+(f.host!==f.env?" ← 环境 "+f.env:"")+(f.proc?"（"+f.proc+"）":"")).join("\n")+"\n":""}端口映射（像 VS Code 的「端口」）">${ICON.port}${(e.forwards||[]).length?`<b>${e.forwards.length}</b>`:""}</button>
         ${cloudBtn(e)}
         <button class="ib bdgw" title="环境浏览器${e.tabs?"（"+e.tabs+" 个标签页，关掉窗口也保留，下次打开直接恢复）":""}" data-a="desktop" ${run?"":"disabled"}>${ICON.globe}${e.tabs?`<b class="bdg">${e.tabs>99?"99+":e.tabs}</b>`:""}</button>
-        ${klBtn(e)}
+        ${e.kind==="desktop"?"":klBtn(e)}
         ${e.kind==="browser"?"":`<button class="ib" title="终端里运行默认 agent（在环境后台「Agent」里安装和切换）" data-a="claude" ${run?"":"disabled"}>${ICON.term}</button>
-        <button class="ib" title="VS Code / Cursor" data-a="vscode" ${run?"":"disabled"}>${ICON.code}</button>`}</div></td>
+        <button class="ib" title="VS Code / Cursor" data-a="vscode" ${run?"":"disabled"}>${ICON.code}</button>`}
+        <button class="ib" data-a="desktop" title="打开桌面 · 双向文本剪贴板" aria-label="打开桌面" ${run?"":"disabled"}>${ICON.monitor}</button></div></td>
       <td>${st}${resHTML(e)}</td>
       <td class="time">${ago(e.lastOpened)}</td>
       <td><div class="ops">
-        ${run?`<button class="btn sm pri" data-a="${e.kind==="browser"?"desktop":"admin"}">打开</button>`:`<button class="btn sm pri" data-a="start" ${busy?"disabled":""}>${ICON.play}启动</button>`}
+        ${run?`<button class="btn sm pri" data-a="${e.kind!=="dev"?"desktop":"admin"}">打开</button>`:`<button class="btn sm pri" data-a="start" ${busy?"disabled":""}>${ICON.play}启动</button>`}
         <button class="ib" title="更多" data-a="more">${ICON.more}</button></div></td></tr>`}).join("");
   updSel();
 }
@@ -1048,7 +1084,7 @@ $("envRows").addEventListener("click",async e=>{
   const b=e.target.closest("[data-a]");if(!b)return;const a=b.dataset.a;
   if(a==="start"){await act(n,"start");toast("已加入任务：启动 "+n)}
   else if(a==="admin"){window.open(env.adminURL,"_blank");api(`/api/envs/${n}/opened`,{})}
-  else if(a==="desktop"){window.open(env.desktopURL,"_blank");api(`/api/envs/${n}/opened`,{})}
+  else if(a==="desktop"){window.open(env.desktopURL,"easycc_desktop_"+n);api(`/api/envs/${n}/opened`,{})}
   else if(a==="link"){openUrlModal("",n)}
   else if(a==="kiteline"){openKiteline(n,false)}
   else if(a==="cloud"){if(!ACCT||!ACCT.loggedIn){openLogin();return}const r=await api(`/api/envs/${n}/cloud-push`,{});toast(r.ok?"开始同步 "+n+" 到云端":r.message);if(r.ok){pollFast();loadJobs()}}
@@ -1058,7 +1094,7 @@ $("envRows").addEventListener("click",async e=>{
     toast(CHK[n].msg);await loadEnvs().catch(()=>renderEnvs())}
   else if(a==="ports"){openPorts(n)}
   else if(a==="claude"){const r=await api(`/api/envs/${n}/terminal`,{what:"claude"});toast(r.message)}
-  else if(a==="vscode"){toast("正在打开 VS Code…");const r=await api(`/api/envs/${n}/vscode`,{});toast(r.message)}
+  else if(a==="vscode"){toast("正在准备 VS Code，首次连接可能需要下载服务端…");const r=await api(`/api/envs/${n}/vscode`,{});toast(r.message)}
   else if(a==="more")showMenu(b,env);
 });
 async function act(n,a){const r=await api(`/api/envs/${n}/${a}`,{});await loadEnvs();pollFast();return r}
@@ -1073,8 +1109,9 @@ async function batch(a){
 function showMenu(btn,env){
   const m=$("menu"),run=env.status==="running";
   m.innerHTML=`<button data-m="edit">编辑</button><button data-m="clone">复制环境</button>
-    <button data-m="clash">手机订阅（Clash）</button><button data-m="host">${env.hostAccess?"撤销访问本机":"一键授权访问本机"}</button>
-    ${run?`${env.kind==="browser"?`<button data-m="admin">环境后台</button>`:`<button data-m="shell">打开终端（不启动 Claude）</button>`}<hr><button data-m="restart">重启</button><button data-m="stop">停止</button>`:""}
+    ${run&&env.nativeDesktop?'<button data-m="native">Mac 屏幕共享</button>':""}
+    ${env.offline?"":'<button data-m="clash">手机订阅（Clash）</button>'}
+    ${run?`${env.kind!=="dev"?`<button data-m="admin">环境后台</button>`:`<button data-m="shell">打开终端（不启动 Claude）</button>`}<hr><button data-m="restart">重启</button><button data-m="stop">停止</button>`:""}
     <hr><button data-m="rm" class="danger">删除环境</button>`;
   const r=btn.getBoundingClientRect();m.style.display="block";
   m.style.left=Math.min(r.right-170,innerWidth-180)+"px";m.style.top=Math.min(r.bottom+4,innerHeight-m.offsetHeight-8)+"px";
@@ -1082,13 +1119,16 @@ function showMenu(btn,env){
     if(k==="link")openUrlModal("",n);
     if(k==="cloudforce"){if(!confirm("用本机的 "+n+" 覆盖云端版本？别的电脑同步上去的改动会丢。"))return;const r=await api(`/api/envs/${n}/cloud-push`,{force:true});toast(r.ok?"开始强制同步":r.message);if(r.ok)pollFast()}
     if(k==="clash")openClash("env",n);
+    if(k==="native"){
+      const r=await api(`/api/envs/${n}/native-desktop`,{});
+      if(!r.ok){toast(r.message);return}
+      $("nativePass").textContent=r.password;openModal("mNative");return;
+    }
     if(k==="edit")openEditor(env);
     else if(k==="clone"){cloneFrom=n;$("cName").value=n+"-copy";openModal("mClone")}
     else if(k==="check"){toast("正在检测 "+n+" 的代理…");const r=await api(`/api/envs/${n}/check`,{});toast(r.ok?`可用 · ${r.ip} · ${r.latency} ms`:"不可用："+r.error);loadEnvs()}
     else if(k==="admin")window.open(env.adminURL,"_blank");
     else if(k==="export")openExport(env);
-    else if(k==="host"){if(!env.hostAccess&&!confirm(`授权 ${n} 访问你电脑本机上的服务（localhost 上的端口）？环境里访问 host.internal:端口 就是本机 localhost:端口，本地证书自动导入。随时可以撤销。`))return;
-      toast("处理中…");const r=await api(`/api/envs/${n}/hostaccess`,{access:!env.hostAccess});toast(r.message);loadEnvs()}
     else if(k==="shell"){const r=await api(`/api/envs/${n}/terminal`,{what:"shell"});toast(r.message)}
     else if(k==="rm"){if(confirm(`删除环境 ${n}？浏览器、Claude 登录等数据会一起删掉（项目目录不动）。`)){await act(n,"rm");toast("正在删除 "+n)}}
     else{await act(n,k);toast("已加入任务")}};
@@ -1099,7 +1139,9 @@ document.addEventListener("click",e=>{if(!e.target.closest("#menu")&&!e.target.c
 document.querySelectorAll("#dtabs button").forEach(b=>b.onclick=()=>dtab(b.dataset.s));
 function dtab(s){document.querySelectorAll("#dtabs button").forEach(b=>b.classList.toggle("on",b.dataset.s===s));document.querySelectorAll(".dsec").forEach(x=>x.classList.toggle("on",x.id==="s-"+s))}
 document.querySelectorAll("#pMode button").forEach(b=>b.onclick=()=>setPMode(b.dataset.v));
-function setPMode(v){pMode=v;document.querySelectorAll("#pMode button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));$("pLib").style.display=v==="lib"?"":"none";$("pCustom").style.display=v==="custom"?"":"none";$("testRes").innerHTML=""}
+function setPMode(v){pMode=v;
+  const off=v==="offline";$("offlineHint").hidden=!off;$("bTest").parentElement.style.display=off?"none":"";
+  $("eUDP").disabled=off;$("eRelay").disabled=off;document.querySelectorAll("#pMode button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));$("pLib").style.display=v==="lib"?"":"none";$("pCustom").style.display=v==="custom"?"":"none";$("testRes").innerHTML=""}
 document.querySelectorAll("#eType button").forEach(b=>b.onclick=()=>setEType(b.dataset.v));
 function setEType(v){eType=v;document.querySelectorAll("#eType button").forEach(b=>b.classList.toggle("on",b.dataset.v===v))}
 $("eUrl").onchange=()=>{try{const v=$("eUrl").value.trim();if(!v)return;const u=new URL(v.includes("://")?v:"socks5://"+v);
@@ -1111,49 +1153,51 @@ function renderPick(){
   $("pPick").innerHTML=list.length?list.map(p=>{const c=p.check||{};return `<div class="pitem${pPicked===p.id?" on":""}" data-id="${p.id}">
     <input type="radio" name="pp" ${pPicked===p.id?"checked":""} style="accent-color:#f2f3f5">
     <div style="flex:1;min-width:0"><div class="mono" style="font-size:12.5px">${esc(p.name||p.host+":"+p.port)}</div>
-    <div class="sub2">${esc(p.type)}://${esc(p.host)}:${p.port}${p.group?" · "+esc(p.group):""}</div></div>
-    <div style="text-align:right">${c.at?(c.ok?`<div class="exitip">${flag(c.country)} ${esc(c.ip)}</div><div class="sub2">${c.latency} ms</div>`:'<span class="c-bad" style="font-size:12px">不可用</span>'):'<span class="c-mute" style="font-size:12px">未检测</span>'}</div></div>`}).join(""):'<div class="empty" style="padding:24px">代理库里没有可选的代理</div>';
+    <div class="sub2">${esc(p.type)}://${esc(p.host)}:${p.port}${p.group?" · "+esc(p.group):""}</div>${relayLabel(p)}</div>
+    <div style="text-align:right">${c.at?(c.ok?`<div class="exitip">${flag(c.country)} ${esc(c.ip)}</div><div class="sub2">${c.latency} ms${c.mbps!=null?" · "+esc(c.mbps)+" Mbps":""}</div>`:'<span class="c-bad" style="font-size:12px">不可用</span>'):'<span class="c-mute" style="font-size:12px">未检测</span>'}</div></div>`}).join(""):'<div class="empty" style="padding:24px">代理库里没有可选的代理</div>';
 }
 $("pSearch").oninput=renderPick;
 $("pPick").onclick=e=>{const it=e.target.closest(".pitem");if(it){pPicked=it.dataset.id;renderPick();$("testRes").innerHTML=""}};
 let eKind="dev";
 document.querySelectorAll("#kindCards .tc").forEach(c=>c.onclick=()=>setKind(c.dataset.k));
-function setKind(k){eKind=k;document.querySelectorAll("#kindCards .tc").forEach(c=>c.classList.toggle("on",c.dataset.k===k));
-  $("tabProj").textContent=k==="browser"?"文件夹（可选）":"项目目录";
-  $("eDir").placeholder=k==="browser"?"可选：留空就用独立文件夹（下载的文件在这里）":"~/code/my-app";$("rootF").style.display=(k==="browser"||editing)?"none":""}
+function setKind(k){eKind=k;
+  if(!editing&&k==="desktop"){$("eAuto").checked=false;setPMode("offline")}document.querySelectorAll("#kindCards .tc").forEach(c=>c.classList.toggle("on",c.dataset.k===k));
+  $("tabProj").textContent=k!=="dev"?"文件夹（可选）":"项目目录";
+  $("eDir").placeholder=k!=="dev"?"可选：留空就用独立文件夹（下载的文件在这里）":"~/code/my-app";$("rootF").style.display=(k!=="dev"||editing)?"none":""}
 async function openEditor(env){
   editing=env?env.name:null;await loadProxies(true);
   $("dTitle").textContent=env?"编辑环境 · "+env.name:"新建环境";$("bSave").textContent=env?"保存":"创建";
   $("eName").value=env?env.name:"";$("eName").disabled=!!env;$("eGroup").value=env?env.group:(grp||"");$("eNote").value=env?env.note:"";
-  pPicked=env?env.proxyId:"";setPMode(env?(env.proxyId?"lib":"custom"):(PX.length?"lib":"custom"));
+  $("eUDP").checked=!!(env&&env.udp);
+  pPicked=env?env.proxyId:"";setPMode(env&&env.offline?"offline":env?(env.proxyId?"lib":"custom"):(PX.length?"lib":"custom"));
   setEType(env?env.proxy.type:"socks5");$("eHost").value=env&&!env.proxyId?env.proxy.host:"";$("ePort").value=env&&!env.proxyId?env.proxy.port:"";
   $("eUser").value=env&&!env.proxyId?env.proxy.user:"";$("ePass").value="";$("ePass").placeholder=env&&env.proxy.hasPass?"•••••• 不改就留空":"";
   $("eDir").value=env?env.path:"";$("eRoot").value="";setKind(env?env.kind:"dev");$("kindF").style.display=env?"none":"";
-  $("eTz").value=env?env.tzOverride:"";$("eLang").value=env?env.acceptLanguage:"";$("eExpect").value=env?env.expectIP:"";$("eRule").value=env&&env.exitRule||"country";$("eRelay").value=env&&env.relay||"";
+  $("eTz").value=env?env.tzOverride:"";$("eLang").value=env?env.acceptLanguage:"";$("eExpect").value=env?env.expectIP:"";$("eRule").value=env&&env.exitRule||"country";$("eRelay").value=env&&!env.relayId?env.relay||"":"";
   $("eScreen").value=env&&env.screen?env.screen:"";if(env&&env.screen&&$("eScreen").value!==env.screen){$("eScreen").insertAdjacentHTML("beforeend",`<option>${esc(env.screen)}</option>`);$("eScreen").value=env.screen}$("eBrowser").value=env&&env.browser||"firefox";$("personaRow").style.display=env?"":"none";EDITING=env&&env.name;$("eCpus").value=env&&env.cpus?env.cpus:"";$("eMem").value=env&&env.memory?env.memory:"4G";
   $("eAuto").checked=env?env.autostartBrowser:true;$("eFwd").checked=env?!!env.forwardLocalhost:false;$("eAwake").checked=env?!!env.keepAwake:false;$("startNowL").style.display=env?"none":"";
   $("testRes").innerHTML="";renderPick();dtab("base");
   $("mask").classList.add("on");$("drawer").classList.add("on");setTimeout(()=>(env?$("eGroup"):$("eName")).focus(),250);
 }
-function closeAll(){$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
+function closeAll(){$("nodesUrl").value="";$("nodesFile").value="";$("nativePass").textContent="";$("pxPass").value="";$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeAll()});
-function drawerProxy(){return pMode==="lib"?{proxyId:pPicked}:{proxy:{type:eType,host:$("eHost").value.trim(),port:$("ePort").value.trim(),user:$("eUser").value,pass:$("ePass").value}}}
+function drawerProxy(){return pMode==="offline"?{offline:true,udp:false,relay:""}:pMode==="lib"?{proxyId:pPicked}:{proxy:{type:eType,host:$("eHost").value.trim(),port:$("ePort").value.trim(),user:$("eUser").value,pass:$("ePass").value}}}
 function renderTest(r){
-  $("testRes").innerHTML=r.ok?`<div class="card ok"><div class="row" style="margin-bottom:6px"><b class="c-ok">✓ 代理可用</b><span class="spacer"></span><span class="mono c-mute">${r.latency} ms</span></div>
+  $("testRes").innerHTML=r.ok?`<div class="card ok"><div class="row" style="margin-bottom:6px"><b class="c-ok">✓ 代理可用</b><span class="spacer"></span><span class="mono c-mute">${r.latency} ms · ${r.mbps!=null?esc(r.mbps)+" Mbps":"测速未完成"}</span></div>
     <div class="kv"><div>出口 IP</div><div class="mono">${flag(r.country)} ${esc(r.ip)}</div><div>位置</div><div>${esc([r.city,r.countryName].filter(Boolean).join(", "))}</div>
-    <div>时区</div><div class="mono">${esc(r.timezone)}</div><div>运营商</div><div>${esc(r.isp)}</div><div>IP 类型</div><div>${r.hosting?'<span class="c-warn">机房 IP（更容易被风控）</span>':'<span class="c-ok">住宅 / 运营商</span>'}</div></div></div>`
+    <div>时区</div><div class="mono">${esc(r.timezone)}</div><div>运营商</div><div>${esc(r.isp)}</div><div>IP 类型</div><div>${r.hosting==null?"未知":r.hosting?'<span class="c-warn">机房 IP（更容易被风控）</span>':'<span class="c-ok">住宅 / 运营商</span>'}</div></div></div>`
     :`<div class="card bad"><b class="c-bad">✗ 代理不可用</b><div class="c-mute" style="margin-top:4px">${esc(r.error)}</div></div>`;
 }
 async function testDrawerProxy(){
   const p=drawerProxy();if(pMode==="lib"&&!pPicked){toast("先选一个代理");return}
   const b=$("bTest");b.disabled=true;b.innerHTML='<span class="spin"></span> 检测中';
-  try{renderTest(await api("/api/proxies/test",Object.assign({env:editing||""},p)))}catch(e){}
+  try{renderTest(await api("/api/proxies/test",Object.assign({env:editing||"",relay:$("eRelay").value.trim()},p)))}catch(e){}
   b.disabled=false;b.textContent="检测代理";
 }
 async function pickFolder(id){const r=await api("/api/pick-folder",{start:$(id).value});if(r.ok)$(id).value=r.path;else if(r.message)toast(r.message)}
 async function saveEnv(){
   const body=Object.assign({name:$("eName").value.trim(),group:$("eGroup").value.trim(),note:$("eNote").value.trim(),dir:$("eDir").value.trim(),root:$("eRoot").value.trim(),
-    tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:$("eRelay").value.trim(),screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
+    tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:$("eRelay").value.trim(),udp:$("eUDP").checked,screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
     autostartBrowser:$("eAuto").checked,forwardLocalhost:$("eFwd").checked,keepAwake:$("eAwake").checked,startNow:$("eStart").checked,kind:eKind},drawerProxy());
   if(!editing&&!body.name){dtab("base");toast("请填环境名称");return}
   if(pMode==="lib"&&!pPicked){dtab("proxy");toast("请选择一个代理");return}
@@ -1200,7 +1244,7 @@ function openUrlModal(url,env){
   const runFirst=[...ENVS].sort((a,b)=>(b.status==="running")-(a.status==="running")||(b.lastOpened||0)-(a.lastOpened||0));
   oPicked=env||(runFirst[0]||{}).name||"";
   const draw=()=>{$("oEnvs").innerHTML=runFirst.length?runFirst.map(e=>`<div class="pitem${oPicked===e.name?" on":""}" data-n="${esc(e.name)}">
-    <input type="radio" ${oPicked===e.name?"checked":""} style="accent-color:#f2f3f5"><div style="flex:1;min-width:0"><div class="nm" style="font-size:13px">${esc(e.name)}<span class="kind ${e.kind==="browser"?"":"dev"}">${e.kind==="browser"?"浏览器":"开发"}</span></div>
+    <input type="radio" ${oPicked===e.name?"checked":""} style="accent-color:#f2f3f5"><div style="flex:1;min-width:0"><div class="nm" style="font-size:13px">${esc(e.name)}<span class="kind ${e.kind==="browser"?"":"dev"}">${e.kind==="desktop"?"家用桌面":e.kind==="browser"?"浏览器":"开发"}</span></div>
     <div class="sub2">${e.exit&&e.exit.ip?flag(e.exit.country)+" "+esc(e.exit.ip)+" · "+esc(e.exit.location||""):esc(e.proxy.host)}</div></div>
     ${e.status==="running"?'<span class="st running"><i></i>运行中</span>':'<span class="st stopped"><i></i>会先启动</span>'}</div>`).join(""):'<div class="empty" style="padding:24px">还没有环境，先新建一个</div>'};
   draw();$("oEnvs").onclick=e=>{const it=e.target.closest(".pitem");if(it){oPicked=it.dataset.n;draw()}};
@@ -1247,18 +1291,18 @@ async function uploadImport(f){
   showImportForm(r)}
 function showImportForm(r){
   iTmp=r.tmp;iMeta=r;$("iPick").style.display="none";$("iForm").style.display="";$("iGo").disabled=false;
-  $("iInfo").innerHTML=`<div>原名称</div><div class="mono">${esc(r.name)} <span class="kind ${r.kind==="browser"?"":"dev"}">${r.kind==="browser"?"浏览器":"开发"}</span></div>
-    <div>代理</div><div class="mono">${esc(r.proxy.type)}://${esc(r.proxy.host)}:${r.proxy.port}</div>
+  $("iInfo").innerHTML=`<div>原名称</div><div class="mono">${esc(r.name)} <span class="kind ${r.kind!=="dev"?"":"dev"}">${r.kind==="desktop"?"家用桌面":r.kind==="browser"?"浏览器":"开发"}</span></div>
+    <div>代理</div><div class="mono">${r.offline?"网卡离线":esc(r.proxy.type)+"://"+esc(r.proxy.host)+":"+esc(r.proxy.port)}</div>
     <div>上次出口</div><div class="mono">${r.exit&&r.exit.ip?flag(r.exit.country)+" "+esc(r.exit.ip)+" · "+esc(r.exit.location||""):"—"}</div>
     <div>用户数据</div><div>${r.files} 个文件，${fmtBytes(r.bytes)}${r.withLogin?"，含登录状态":"，不含登录状态"}</div>
     <div>${r.cloudName?"同步于":"导出于"}</div><div>${r.exportedAt?new Date(r.exportedAt*1000).toLocaleString():"—"}${r.cloudName?` · 云端 v${r.cloudVersion}`:""}</div>`;
-  $("iName").value=r.suggestedName;$("iDirF").style.display=r.kind==="browser"?"none":"";
-  $("iDir").value=r.path||"";$("iDirHelp").innerHTML=r.kind==="browser"?"":(r.pathExists?'<span class="c-ok">这台电脑上有这个目录</span>':'<span class="c-warn">这台电脑上没有这个目录：选一个已有的项目目录，或者照原路径新建一个空目录</span>');
+  $("iName").value=r.suggestedName;$("iDirF").style.display=r.kind!=="dev"?"none":"";
+  $("iDir").value=r.path||"";$("iDirHelp").innerHTML=r.kind!=="dev"?"":(r.pathExists?'<span class="c-ok">这台电脑上有这个目录</span>':'<span class="c-warn">这台电脑上没有这个目录：选一个已有的项目目录，或者照原路径新建一个空目录</span>');
   $("iPassF").style.display=r.needPassword?"":"none";$("iPass").value="";
 }
 async function doImport(){
   if(!iTmp)return;const b=$("iGo");b.disabled=true;
-  try{const r=await api("/api/import/commit",{tmp:iTmp,name:$("iName").value.trim(),dir:iMeta.kind==="browser"?"":$("iDir").value.trim(),pass:$("iPass").value,startNow:$("iStart").checked});
+  try{const r=await api("/api/import/commit",{tmp:iTmp,name:$("iName").value.trim(),dir:iMeta.kind!=="dev"?"":$("iDir").value.trim(),pass:$("iPass").value,startNow:$("iStart").checked});
     toast(r.message);if(r.ok){closeAll();await loadEnvs();pollFast()}}
   finally{b.disabled=false}
 }
@@ -1346,6 +1390,45 @@ async function cloudDel(name){if(!confirm(`从云端删除 ${name}？本机的�
 
 /* ---------- 代理库 ---------- */
 async function loadProxies(quiet){const r=await api("/api/proxies");PX=r.proxies;$("cPx").textContent=PX.length;if(!quiet||$("p-proxies").classList.contains("on"))renderProxies();return PX}
+async function importNodes(local){
+  const file=$("nodesFile").files[0],url=$("nodesUrl").value.trim(),msg=$("nodesResult");
+  if(!local&&!url&&!file){msg.textContent="请选择文件或填写订阅地址";return}
+  if(!local&&file&&url){msg.textContent="请一次选择一种来源";return}
+  if(!local&&file&&file.size>2097152){msg.textContent="文件不能超过 2 MiB";return}
+  $("nodesSubmit").disabled=$("nodesLocal").disabled=true;msg.textContent="正在导入…";
+  try{
+    const b={group:$("nodesGroup").value.trim(),source:local?"local":url?"url":"file"};
+    if(!local){if(url)b.url=url;else b.text=await file.text()}
+    const r=await api("/api/proxies/import",b);msg.textContent=r.message;
+    if(r.ok){$("nodesUrl").value="";$("nodesFile").value="";await loadProxies()}
+  }catch{msg.textContent="导入失败，请检查来源和格式"}
+  finally{$("nodesSubmit").disabled=$("nodesLocal").disabled=false}
+}
+$("nodesSubmit").onclick=()=>importNodes(false);
+$("nodesLocal").onclick=()=>importNodes(true);
+function relayLabel(p){
+  const up=p&&p.relayId&&PX.find(x=>x.id===p.relayId);
+  return up?'<div class="sub2">经 '+esc(up.name||up.host+":"+up.port)+' → 落地</div>':"";
+}
+function editProxy(p){
+  $("pxRelay").innerHTML='<option value="">不使用中转</option>'+PX.filter(x=>x.id!==p.id&&!x.relayId).map(x=>`<option value="${esc(x.id)}">${esc(x.name||x.host)} · ${esc(x.type)} ${esc(x.host)}:${x.port}</option>`).join("");
+  $("pxRelay").value=p.relayId||"";
+  const keys=["name","group","type","host","port","user"],field=k=>$("px"+k[0].toUpperCase()+k.slice(1));
+  keys.forEach(k=>field(k).value=p[k]??"");
+  $("pxPass").value="";$("pxPass").disabled=$("pxClear").checked=false;
+  $("pxPass").placeholder=p.hasPass?"留空保留，变更地址或账号需重填":"可选";
+  $("pxBound").textContent=p.usedBy.length?"已绑定 "+p.usedBy.join("、")+"。改动连接信息会重启正在使用此代理的环境，请先保存工作。":"尚未绑定环境。";
+  $("pxSave").onclick=async()=>{
+    const data={id:p.id,relayId:$("pxRelay").value,pass:$("pxPass").value,clearPassword:$("pxClear").checked};
+    keys.forEach(k=>data[k]=field(k).value.trim());
+    $("pxSave").disabled=true;
+    try{
+      const r=await api("/api/proxies/update",data);toast(r.message);
+      if(r.ok){closeAll();await Promise.all([loadProxies(),loadEnvs()]);if(r.restarted.length)pollFast()}
+    }finally{$("pxSave").disabled=false}
+  };
+  openModal("mEditProxy");$("pxName").focus();
+}
 function renderProxies(){
   const q=$("pq").value.trim().toLowerCase();
   const list=PX.filter(p=>!q||[p.name,p.host,p.group,(p.check||{}).ip,(p.check||{}).countryName,(p.check||{}).city].join(" ").toLowerCase().includes(q));
@@ -1354,24 +1437,26 @@ function renderProxies(){
     <td><input type="checkbox" class="cb pcb" ${psel.has(p.id)?"checked":""}></td>
     <td><div class="nm">${esc(p.name)||'<span class="c-mute">未命名</span>'}</div>${p.group?`<span class="tag">${esc(p.group)}</span>`:""}</td>
     <td class="mono" style="font-size:12px">${esc(p.type.toUpperCase())}</td>
-    <td><div class="exitip">${esc(p.host)}:${p.port}</div><div class="sub2">${p.user?esc(p.user)+(p.hasPass?" · ••••":""):"无认证"}</div></td>
+    <td><div class="exitip">${esc(p.host)}:${p.port}</div>${relayLabel(p)}<div class="sub2">${p.user?esc(p.user)+(p.hasPass?" · ••••":""):"无认证"}</div></td>
     <td>${c.at?(c.ok?`<div class="exitip">${flag(c.country)} ${esc(c.ip)}</div><div class="sub2">${esc([c.city,c.countryName].filter(Boolean).join(", "))}</div>`:`<span class="st bad"><i></i>不可用</span><div class="sub2" title="${esc(c.error)}">${esc(c.error)}</div>`):'<span class="c-mute">未检测</span>'}</td>
     <td class="mono" style="font-size:12px">${c.ok?`<span class="${c.latency<300?"c-ok":c.latency<800?"c-warn":"c-bad"}">${c.latency} ms</span>`:"—"}</td>
-    <td style="font-size:12px">${c.ok?(c.hosting?'<span class="c-warn">机房</span>':'<span class="c-ok">住宅</span>'):"—"}</td>
+    <td class="mono" style="font-size:12px" title="${esc(c.speedError||'1 MiB HTTPS 下载')}">${c.mbps!=null?esc(c.mbps)+" Mbps":"—"}</td>
+    <td style="font-size:12px">${c.ok&&c.hosting!=null?(c.hosting?'<span class="c-warn">机房</span>':'<span class="c-ok">住宅</span>'):"—"}</td>
     <td style="font-size:12px">${p.usedBy.length?p.usedBy.map(esc).join("、"):'<span class="c-mute">—</span>'}</td>
-    <td><div class="ops"><button class="btn sm" data-pa="check">检测</button><button class="btn sm" data-pa="clash" title="生成 Clash 订阅，手机用同一个出口">订阅</button><button class="ib" data-pa="del" title="删除">✕</button></div></td></tr>`}).join("");
+    <td><div class="ops"><button class="btn sm" data-pa="edit">编辑</button><button class="btn sm" data-pa="check">检测</button><button class="btn sm" data-pa="clash" title="生成 Clash 订阅，手机用同一个出口">订阅</button><button class="ib" data-pa="del" title="删除">✕</button></div></td></tr>`}).join("");
   $("pCheckSel").disabled=$("pDel").disabled=!psel.size;
 }
 $("pq").oninput=renderProxies;
 $("pxRows").addEventListener("click",async e=>{const tr=e.target.closest("tr");if(!tr)return;const id=tr.dataset.id;
   if(e.target.classList.contains("pcb")){e.target.checked?psel.add(id):psel.delete(id);renderProxies();return}
   const b=e.target.closest("[data-pa]");if(!b)return;
+  if(b.dataset.pa==="edit"){editProxy(PX.find(p=>p.id===id));return}
   if(b.dataset.pa==="clash"){openClash("proxy",id);return}
   if(b.dataset.pa==="check"){b.innerHTML='<span class="spin"></span>';await api("/api/proxies/check",{ids:[id]});loadProxies()}
-  else if(b.dataset.pa==="del"){const p=PX.find(x=>x.id===id);if(p.usedBy.length&&!confirm(`${p.usedBy.join("、")} 正在用这个代理（环境里的设置不受影响）。仍然删除？`))return;await api("/api/proxies/delete",{ids:[id]});psel.delete(id);loadProxies()}});
+  else if(b.dataset.pa==="del"){const p=PX.find(x=>x.id===id);if(p.usedBy.length&&!confirm(`${p.usedBy.join("、")} 正在用这个代理（环境里的设置不受影响）。仍然删除？`))return;const r=await api("/api/proxies/delete",{ids:[id]});toast(r.message);psel.delete(id);loadProxies()}});
 $("pall").onchange=e=>{psel=new Set(e.target.checked?PX.map(p=>p.id):[]);renderProxies()};
 async function checkProxies(onlySel){toast("检测中…");await api("/api/proxies/check",{ids:onlySel?[...psel]:[]});await loadProxies();toast("检测完成")}
-async function delProxies(){if(!confirm(`删除选中的 ${psel.size} 个代理？`))return;await api("/api/proxies/delete",{ids:[...psel]});psel.clear();loadProxies()}
+async function delProxies(){if(!confirm(`删除选中的 ${psel.size} 个代理？`))return;const r=await api("/api/proxies/delete",{ids:[...psel]});toast(r.message);psel.clear();loadProxies()}
 async function addProxies(){
   const r=await api("/api/proxies",{text:$("aText").value,name:$("aName").value.trim(),group:$("aGroup").value.trim()});toast(r.message);
   if(r.ok){closeAll();$("aText").value="";$("aName").value="";await loadProxies();if($("aCheck").checked){await api("/api/proxies/check",{ids:PX.slice(-r.added).map(p=>p.id)});loadProxies()}}
