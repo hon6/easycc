@@ -16,12 +16,81 @@ class NetworkTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
-        for ctx in (patch.object(manager, "BASE", tmp.name), patch.object(manager, "FAKE", True),
+        for ctx in (patch.object(manager.time, "sleep"), patch.object(manager, "BASE", tmp.name), patch.object(manager, "FAKE", True),
                     patch.dict(os.environ, HOME=tmp.name, EASYCC_HOME=tmp.name)):
             ctx.start()
             self.addCleanup(ctx.stop)
         self.assertEqual(manager.add_proxies("socks5://u:secret@127.0.0.1:9900\nhttp://a:pass@proxy.example:3128")["added"], 2)
         self.one, self.two = manager.proxies()
+
+    def save_tested(self, draft):
+        result = manager.test_proxy_edit(draft)
+        if not result["ok"]:
+            return result
+        return manager.update_proxy(dict(draft, testToken=result["testToken"]))
+
+    def test_require_matching_test(self):
+        proxy = dict(id=self.one["id"], name="changed")
+        self.assertFalse(manager.update_proxy(proxy)["ok"])
+        with patch.object(manager, "check_proxy", return_value={"ok": False}):
+            self.assertFalse(manager.test_proxy_edit(proxy)["ok"])
+        test = manager.test_proxy_edit(proxy)
+        self.assertFalse(manager.update_proxy(dict(proxy, port="9001", testToken=test["testToken"]))["ok"])
+        test = manager.test_proxy_edit(proxy)
+        with patch.object(manager.time, "monotonic", return_value=1e12):
+            self.assertFalse(manager.update_proxy(dict(proxy, testToken=test["testToken"]))["ok"])
+        chain = dict(id=self.two["id"], relayId=self.one["id"])
+        test = manager.test_proxy_edit(chain)
+        self.assertTrue(self.save_tested(dict(proxy, **{"pass": "rotated"}))["ok"])
+        self.assertFalse(manager.update_proxy(dict(chain, testToken=test["testToken"]))["ok"])
+        self.assertFalse(manager.proxies()[1].get("relayId"))
+
+    def test_udp_policy(self):
+        draft = dict(id=self.one["id"], udp=True)
+        self.assertFalse(manager.test_proxy_edit(dict(id=self.two["id"], udp=True))["ok"])
+        self.assertFalse(manager.test_proxy_edit(dict(draft, relayId=self.two["id"]))["ok"])
+        with patch.object(manager, "check_udp", side_effect=TimeoutError):
+            self.assertFalse(manager.test_proxy_edit(draft)["ok"])
+            self.assertFalse(manager.proxies()[0].get("udp"))
+        with patch.object(manager, "check_udp") as probe:
+            self.assertTrue(self.save_tested(draft)["ok"])
+            probe.assert_called_once()
+        self.assertTrue(manager.proxies()[0]["udp"])
+        self.assertTrue(manager.create_env(dict(kind="desktop", name="udp", proxyId=self.one["id"]))["ok"])
+        cfg = self.base/"udp/conf/config.env"
+        self.assertTrue(nic.route(cfg)["UDP"])
+        self.assertTrue(self.save_tested(dict(draft,udp=False))["ok"])
+        self.assertFalse(nic.route(cfg)["UDP"])
+
+    def test_udp_probe(self):
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            tcp.listen()
+            udp.bind(("127.0.0.1", 0))
+            tcp.settimeout(3)
+            udp.settimeout(3)
+
+            def serve():
+                with tcp.accept()[0] as client:
+                    client.settimeout(3)
+                    self.assertEqual(manager._recv_exact(client, 3), bytes([5, 1, 0]))
+                    client.sendall(bytes([5, 0]))
+                    self.assertEqual(manager._recv_exact(client, 10), bytes([5, 3, 0, 1]) + bytes(6))
+                    client.sendall(bytes([5, 0, 0, 1, 127, 0, 0, 1]) + udp.getsockname()[1].to_bytes(2, "big"))
+                    packet, addr = udp.recvfrom(512)
+                    self.assertEqual(packet[:10], bytes([0, 0, 0, 1, 1, 1, 1, 1, 0, 53]))
+                    reply = bytearray(packet)
+                    reply[12] = 129
+                    reply[17] = 1
+                    reply += bytes.fromhex("c00c000100010000000100047f000001")
+                    udp.sendto(reply, addr)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                server = pool.submit(serve)
+                manager.check_udp(dict(type="socks5",host="127.0.0.1",port=tcp.getsockname()[1]))
+                server.result()
 
     def test_library(self):
         b = {"name": "demo", "kind": "browser", "proxyId": self.one["id"], "udp": True}
@@ -85,23 +154,23 @@ class NetworkTest(unittest.TestCase):
         cfg = self.base / "home/conf/config.env"
         before = cfg.read_bytes()
         with patch.object(manager, "running_names", return_value=({"easycc-home"}, "")), patch.object(manager, "start_job") as start:
-            self.assertTrue(manager.update_proxy({"id":one,"name":"Europe"})["ok"])
-            self.assertFalse(manager.update_proxy({"id":one,"host":"proxy.invalid"})["ok"])
-            self.assertFalse(manager.update_proxy({"id":one,"port":65536})["ok"])
+            self.assertTrue(self.save_tested({"id":one,"name":"Europe"})["ok"])
+            self.assertFalse(self.save_tested({"id":one,"host":"proxy.invalid"})["ok"])
+            self.assertFalse(self.save_tested({"id":one,"port":65536})["ok"])
             self.assertEqual(cfg.read_bytes(), before)
             start.assert_not_called()
-            self.assertTrue(manager.update_proxy({"id":one,"type":"http","host":"proxy.invalid","port":8080,"pass":"change"})["ok"])
+            self.assertTrue(self.save_tested({"id":one,"type":"http","host":"proxy.invalid","port":8080,"pass":"change"})["ok"])
             start.assert_called_once_with("restart","home")
             self.assertEqual(nic.route(cfg)["Proxy"], "http://u:change@proxy.invalid:8080")
             self.assertNotIn("pass",manager.proxy_public(manager.proxies()[0]))
-            self.assertTrue(manager.update_proxy({"id":one, "user":"", "clearPassword":True})["ok"])
+            self.assertTrue(self.save_tested({"id":one, "user":"", "clearPassword":True})["ok"])
             self.assertEqual(nic.route(cfg)["Proxy"], "http://proxy.invalid:8080")
 
     def test_chain(self):
         first, last = self.one["id"], self.two["id"]
-        self.assertTrue(manager.update_proxy({"id":last, "relayId":first})["ok"])
-        self.assertFalse(manager.update_proxy({"id":first, "relayId":last})["ok"])
-        self.assertFalse(manager.update_proxy({"id":last, "relayId":last})["ok"])
+        self.assertTrue(self.save_tested({"id":last, "relayId":first})["ok"])
+        self.assertFalse(self.save_tested({"id":first, "relayId":last})["ok"])
+        self.assertFalse(self.save_tested({"id":last, "relayId":last})["ok"])
         env = dict(name="chain", kind="desktop", proxyId=last)
         self.assertTrue(manager.create_env(env.copy())["ok"])
         cfg = self.base/"chain/conf/config.env"
@@ -109,9 +178,9 @@ class NetworkTest(unittest.TestCase):
         with patch.object(manager, "check_proxy", return_value={}) as test:
             manager.test_route(env)
             self.assertEqual(test.call_args.args[0]["relay"]["host"], self.one["host"])
-        manager.update_proxy({"id":first,"pass":"new"})
+        self.save_tested({"id":first,"pass":"new"})
         self.assertIn("new", nic.route(cfg)["Relay"])
-        self.assertTrue(manager.update_proxy({"id":last,"relayId":""})["ok"])
+        self.assertTrue(self.save_tested({"id":last,"relayId":""})["ok"])
         self.assertFalse(nic.route(cfg)["Relay"])
 
     def test_import(self):

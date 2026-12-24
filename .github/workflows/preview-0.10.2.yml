@@ -1,0 +1,57 @@
+name: Publish easyCC 0.10.2 preview
+on:
+  push:
+    branches:
+      - release/0.10.2
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'hon6/easycc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download installer updates
+        working-directory: releases/0.10.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk '{print $2}' patches.sha256 | xargs -n 1 -P 4 bash -ec '
+            curl -fsSL --proto "=https" --connect-timeout 20 --retry 6 --retry-all-errors --continue-at - --output "$1" "https://easycc.betac.cn/releases/patches/$1"
+          ' --
+          sha256sum -c patches.sha256
+      - name: Rebuild and verify installers against the release manifest
+        working-directory: releases/0.10.2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..60}; do
+            if gh release view v0.10.1 --json assets --jq '.assets | length' | grep -qx 5; then
+              gh release download v0.10.1 -D ../0.10.1 -p '*.dmg' -p '*.tar.gz' -p '*.zip' --clobber && break
+            fi
+            sleep 45
+          done
+          if (cd ../0.10.1 && sha256sum -c SHA256SUMS.txt); then
+            for patch in *.zst; do
+              name=${patch%.zst}
+              zstd -q -d --long=29 --patch-from="../0.10.1/${name/0.10.2/0.10.1}" "$patch" -o "$name"
+            done
+          else
+            awk '{print $2}' SHA256SUMS.txt | xargs -n 1 -P 4 bash -ec '
+              curl -fsSL --proto "=https" --connect-timeout 20 --retry 6 --retry-all-errors --continue-at - --output "$1" "https://easycc.betac.cn/releases/$1"
+            ' --
+          fi
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload verified assets
+        working-directory: releases/0.10.2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.10.2 --verify-tag --prerelease \
+            --title "easyCC 0.10.2 预览版" --notes-file NOTES.md \
+            *.dmg *.zip *.tar.gz SHA256SUMS.txt

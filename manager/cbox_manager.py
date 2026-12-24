@@ -62,7 +62,8 @@ def read_env(path):
     """读 KEY='value' / KEY=value 格式（兼容 shell 的 '\\'' 转义）"""
     out = {}
     try:
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
     except OSError:
         return out
     for line in text.splitlines():
@@ -109,7 +110,8 @@ def shq(v):
 def update_env(path, updates, mode=0o600):
     """按键改写 env 文件，其它行（注释等）原样保留"""
     try:
-        lines = open(path, encoding="utf-8").read().splitlines()
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
     except OSError:
         lines = []
     done = set()
@@ -1199,6 +1201,10 @@ def validate_env_body(b, creating):
             errs.append("选的代理已从代理库删除")
         else:
             px = lib[b["proxyId"]]
+            if "udp" in px:
+                b.setdefault("udp", px["udp"] and not b.get("relay"))
+                if b["udp"] and not px["udp"]:
+                    errs.append("请先在代理库中测试并启用 UDP")
             if px.get("relayId"):
                 try:
                     b["relay"] = build_proxy(linked_proxy(px, lib)["relay"])
@@ -1635,6 +1641,53 @@ def _recv_exact(s, n):
     return buf
 
 
+def _socks_login(s, px):
+    methods = b"\x02" if px.get("user") else b"\x00"
+    s.sendall(b"\x05" + bytes([len(methods)]) + methods)
+    ver, method = _recv_exact(s, 2)
+    if ver != 5:
+        raise ValueError("对方不是 SOCKS5 服务")
+    if method not in methods:
+        raise ValueError("代理不接受认证方式（多半要用户名密码）")
+    if method == 2:
+        u, p = px.get("user", "").encode(), px.get("pass", "").encode()
+        s.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+        if _recv_exact(s, 2) != b"\x01\x00":
+            raise ValueError("用户名或密码错误")
+
+
+def check_udp(px):
+    """Require a DNS reply through the same SOCKS peer as the NIC gateway."""
+    if px.get("type") != "socks5" or px.get("relay"):
+        raise ValueError("UDP 仅适用于单跳 SOCKS5")
+    with socket.create_connection((px["host"], int(px["port"])), timeout=5) as control:
+        _socks_login(control, px)
+        control.sendall(bytes([5, 3, 0, 1]) + bytes(6))
+        header = _recv_exact(control, 4)
+        if header[:3] != bytes([5, 0, 0]) or header[3] not in (1, 4):
+            raise ValueError("节点拒绝 UDP 中继")
+        address = _recv_exact(control, 4 if header[3] == 1 else 16)
+        port = int.from_bytes(_recv_exact(control, 2), "big")
+        peer = control.getpeername()[0]
+        if not port or (any(address) and address != socket.inet_pton(control.family, peer)):
+            raise ValueError("UDP 需要与 SOCKS5 节点相同的中继地址")
+        # SOCKS5 UDP header for 1.1.1.1:53. Never dial the resolver directly.
+        prefix = bytes([0, 0, 0, 1, 1, 1, 1, 1, 0, 53])
+        qid = secrets.token_bytes(2)
+        question = b"\x07example\x03com\x00\x00\x01\x00\x01"
+        query = qid + b"\x01\x00\x00\x01" + bytes(6) + question
+        with socket.socket(control.family, socket.SOCK_DGRAM) as data:
+            data.settimeout(5)
+            data.connect((peer, port))
+            data.send(prefix + query)
+            answer = data.recv(4096)
+        dns = answer[len(prefix):]
+        if (not answer.startswith(prefix + qid) or len(dns) < 12 or not dns[2] & 128 or dns[3] & 15
+                or dns[4:6] != b"\x00\x01" or dns[6:8] == bytes(2) or not dns[12:].startswith(question)
+                or len(dns) < 12 + len(question) + 16):
+            raise ValueError("UDP 探测未收到有效响应")
+
+
 def _tunnel(px, host, port, timeout=10):
     """经代理打通到 host:port 的 TCP 隧道，返回 (socket, 握手耗时 ms)"""
     t0 = time.time()
@@ -1644,18 +1697,7 @@ def _tunnel(px, host, port, timeout=10):
         s = socket.create_connection((px["host"], int(px["port"])), timeout=timeout)
     s.settimeout(timeout)
     if px.get("type", "socks5") == "socks5":
-        methods = b"\x02" if px.get("user") else b"\x00"
-        s.sendall(b"\x05" + bytes([len(methods)]) + methods)
-        ver, method = _recv_exact(s, 2)
-        if ver != 5:
-            raise ValueError("对方不是 SOCKS5 服务")
-        if method not in methods:
-            raise ValueError("代理不接受认证方式（多半要用户名密码）")
-        if method == 2:
-            u, p = px.get("user", "").encode(), px.get("pass", "").encode()
-            s.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
-            if _recv_exact(s, 2)[1] != 0:
-                raise ValueError("用户名或密码错误")
+        _socks_login(s, px)
         h = host.encode()
         s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + port.to_bytes(2, "big"))
         head = _recv_exact(s, 4)
@@ -1866,7 +1908,45 @@ def test_route(body):
         return {"ok": False, "error": "请检查中转地址和密码"}
 
 
-def update_proxy(body):
+_proxy_tests = {}
+
+
+def test_proxy_edit(body):
+    prepared = update_proxy(body, preview=True)
+    if not prepared["ok"]:
+        return prepared
+    route, key = prepared["route"], prepared["key"]
+    result = check_proxy(route)
+    if not result["ok"]:
+        return {"ok": False, "message": result.get("error") or "代理连接失败"}
+    if not FAKE and not result.get("mbps"):
+        # A working proxy may rate-limit the speed test. Verify TLS separately.
+        import ssl
+        try:
+            sock, _ = _tunnel(route, "1.1.1.1", 443, timeout=6)
+            with sock, ssl.create_default_context().wrap_socket(sock, server_hostname="1.1.1.1"):
+                pass
+        except (OSError, ValueError):
+            return {"ok": False, "message": "HTTPS 连接验证失败，请检查代理或中转"}
+    if route.get("udp"):
+        try:
+            check_udp(route)
+        except (OSError, ValueError):
+            return {"ok": False, "message": "UDP 测试失败，请检查同地址中继和 UDP 转发，或取消勾选"}
+        result["udp"] = True
+    token = secrets.token_urlsafe(24)
+    with _write_lock:
+        now = time.monotonic()
+        for old in list(_proxy_tests):
+            if _proxy_tests[old][0] <= now:
+                del _proxy_tests[old]
+        if len(_proxy_tests) >= 128:
+            del _proxy_tests[next(iter(_proxy_tests))]
+        _proxy_tests[token] = (now + 300, key, result)
+    return {"ok": True, "check": result, "testToken": token}
+
+
+def update_proxy(body, *, preview=False):
     with _write_lock:
         lst = proxies()
         p = next((p for p in lst if p["id"] == body.get("id")), None)
@@ -1902,7 +1982,27 @@ def update_proxy(body):
                     raise ValueError("中转和落地不能是同一地址")
             except ValueError as exc:
                 return {"ok": False, "message": str(exc)}
-        changed = build_proxy(new) != build_proxy(p) or new["relayId"] != p.get("relayId", "")
+        if "udp" in body:
+            if not isinstance(body["udp"], bool):
+                return {"ok": False, "message": "UDP 选项格式无效"}
+            new["udp"] = body["udp"]
+        if new.get("udp") and (new["type"] != "socks5" or new["relayId"]):
+            return {"ok": False, "message": "UDP 仅适用于单跳 SOCKS5"}
+        route = linked_proxy(new, library)
+        # Bind the short-lived proof to both hops, including stored passwords.
+        key = hashlib.sha256(json.dumps([p["id"], build_proxy(p), p.get("relayId"), p.get("udp"),
+                                        build_proxy(new), new["relayId"], new.get("udp"),
+                                        build_proxy(route["relay"]) if route.get("relay") else ""]).encode()).digest()
+        if preview:
+            return {"ok": True, "route": route, "key": key}
+        proof = _proxy_tests.pop(str(body.get("testToken", "")), None)
+        if not proof or proof[0] <= time.monotonic() or key != proof[1]:
+            return {"ok": False, "message": "请先测试当前配置，测试结果有效期为 5 分钟"}
+        udp_changed = bool(p.get("udp")) != bool(new.get("udp"))
+        if "udp" not in p and new.get("udp") is False:
+            udp_changed = any(read_env(os.path.join(inst_dir(n), "conf/config.env")).get("SOCKS_UDP") == "1"
+                              for n in proxy_public(p)["usedBy"])
+        changed = build_proxy(new) != build_proxy(p) or new["relayId"] != p.get("relayId", "") or udp_changed
         bound = proxy_public(p)["usedBy"] if changed else []
         if any(active_job(n) for n in bound):
             return {"ok": False, "message": "关联环境有任务正在进行，请稍后保存"}
@@ -1917,11 +2017,13 @@ def update_proxy(body):
             edits = {"PROXY_URL" if is_exit else "RELAY_URL": build_proxy(new)}
             if is_exit and (new["relayId"] or p.get("relayId")):
                 edits["RELAY_URL"] = build_proxy(library[new["relayId"]]) if new["relayId"] else ""
-            if conf.get("SOCKS_UDP") == "1" and (new["type"] != "socks5" or edits.get("RELAY_URL")):
+            if is_exit and (udp_changed or ("udp" in new and not new["udp"])):
+                edits["SOCKS_UDP"] = "1" if new["udp"] and not edits.get("RELAY_URL", conf.get("RELAY_URL")) else "0"
+            if edits.get("SOCKS_UDP", conf.get("SOCKS_UDP")) == "1" and (new["type"] != "socks5" or edits.get("RELAY_URL")):
                 return {"ok": False, "message": "请先关闭 %s 网卡的 UDP 转发" % name}
             configs[name] = (path, edits, {k: conf.get(k, "") for k in edits}, is_exit)
+        new["check"] = proof[2]
         if changed:
-            new["check"] = {}
             for item in lst:
                 if item.get("relayId") == p["id"]:
                     item["check"] = {}
@@ -3048,6 +3150,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"ok": False, "message": "请先解除其他节点对该中转的引用"})
                 save_proxies([p for p in lst if p["id"] not in ids])
             return self.send(200, {"ok": True, "message": "已删除 %d 个代理" % len(ids)})
+        if path == "/api/proxies/test-edit":
+            return self.send(200, test_proxy_edit(b))
         if path == "/api/proxies/update":
             return self.send(200, update_proxy(b))
         if path == "/api/pick-folder":

@@ -577,6 +577,35 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
 .code6{color:var(--fg)}
 .log{background:rgba(0,0,0,.26)}
 .acct .av{color:var(--ink);background:var(--lit)}
+/* Single-line controls use the same metrics in WebKit and Chromium. */
+:root{--field-height:38px;--body-size:13px;--small-size:12px}
+select.in,input.in:not([type=file]){height:var(--field-height);font-size:var(--body-size);line-height:20px}
+select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overflow:ellipsis;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%23c8c8cf' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-size:16px;background-position:right 11px center;background-repeat:no-repeat}
+.btn{justify-content:center;min-height:34px}
+.btn.sm{min-height:28px}
+.btn[aria-busy=true]{position:relative;cursor:progress;opacity:.9;transform:none;color:transparent!important;transition:none}
+.btn[aria-busy=true]::after{content:"";position:absolute;inset:0;margin:auto;box-sizing:border-box;width:14px;height:14px;border:2px solid rgba(150,150,155,.48);border-top-color:var(--fg);border-radius:50%;animation:sp .8s linear infinite}
+.btn.pri[aria-busy=true]::after{border-top-color:var(--ink)}
+#pxRows td,#pxRows .exitip,#pxRows .px-name,#pxRows .px-group{font-size:var(--body-size);line-height:20px}
+#pxRows .px-name,#pxRows .px-group{display:block;max-width:150px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#pxRows .px-name{font-weight:500;cursor:pointer;background:none;border:none;color:var(--fg);padding:0;text-align:left}
+#pxRows .px-name:hover{text-decoration:underline}
+#pxRows .px-group{color:var(--mute)}
+#pxRows .ops .btn{height:28px;min-width:46px}
+#pxRows .sub2,#pxRows .ops .btn{font-size:var(--small-size)}
+#pxRows .ops .ib{height:28px;width:28px}
+#mEditProxy .f{min-width:0}
+#mEditProxy .g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.px-connection{display:grid;grid-template-columns:1.1fr 2fr .85fr;gap:0 var(--sp-2)}
+#mEditProxy .row,#mEditProxy .help{font-size:var(--body-size)}
+#mEditProxy .help{color:var(--mute);line-height:20px;margin:4px 0 0}
+#mEditProxy .df .btn{min-width:76px}
+#mEditProxy .df #pxTest{min-width:96px}
+#pxFeedback{font-size:var(--body-size);line-height:20px;min-height:20px;overflow-wrap:anywhere;margin-top:var(--sp-1)}
+#pxUDP:disabled{opacity:.45;cursor:not-allowed}
+@media(max-width:540px){.px-connection{grid-template-columns:1fr 1fr}.px-connection .f:nth-child(2){grid-column:1/-1;grid-row:2}}
 </style>
 <script src="/qrcode.js"></script>
 <script>if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.cboxlog)document.documentElement.classList.add('native')</script>
@@ -799,15 +828,17 @@ tbody tr.sel{background:rgba(255,255,255,.09)}
   <div class="dh"><h2>编辑代理</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
   <div class="dbody">
     <div class="g2"><div class="f"><label>名称</label><input class="in" id="pxName"></div><div class="f"><label>分组</label><input class="in" id="pxGroup"></div></div>
-    <div class="g3"><div class="f"><label>类型</label><select class="in" id="pxType"><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select></div>
-      <div class="f"><label>服务器地址</label><input class="in" id="pxHost"></div><div class="f"><label>端口</label><input class="in" id="pxPort" type="number" min="1" max="65535"></div></div>
+    <div class="px-connection"><div class="f"><label for="pxType">类型</label><select class="in" id="pxType"><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select></div>
+      <div class="f"><label>服务器地址</label><input class="in" id="pxHost"></div><div class="f"><label>端口</label><input class="in" id="pxPort" inputmode="numeric" maxlength="5"></div></div>
     <div class="g2"><div class="f"><label>用户名</label><input class="in" id="pxUser" autocomplete="off"></div><div class="f"><label>密码</label><input class="in" type="password" autocomplete="new-password" id="pxPass"></div></div>
     <label class="row"><input class="cb" id="pxClear" type="checkbox" onchange="$('pxPass').disabled=this.checked">清除已保存的密码</label>
     <div class="f" style="margin-top:14px"><label>链式代理 · 上游中转</label><select class="in" id="pxRelay"></select>
-    <p class="help">本机 → 中转 → 当前节点 → 目标。链式代理只转发 TCP，节点断开不会改用其他出口。</p></div>
+    </div>
+    <label class="row"><input type="checkbox" class="cb" id="pxUDP">支持 UDP<span class="c-mute" id="pxUDPNote"></span></label>
     <p class="help" id="pxBound"></p>
+    <div role="status" aria-live="polite" id="pxFeedback"></div>
   </div>
-  <div class="df"><span class="spacer"></span><button class="btn" onclick="closeAll()">取消</button><button class="btn pri" id="pxSave">保存</button></div>
+  <div class="df"><button class="btn" id="pxTest">测试连接</button><span class="spacer"></span><button class="btn" onclick="closeAll()">取消</button><button class="btn pri" id="pxSave" disabled>保存</button></div>
 </div>
 <div class="modal" id="mAdd">
   <div class="dh"><h2>添加代理</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
@@ -1139,11 +1170,18 @@ document.addEventListener("click",e=>{if(!e.target.closest("#menu")&&!e.target.c
 document.querySelectorAll("#dtabs button").forEach(b=>b.onclick=()=>dtab(b.dataset.s));
 function dtab(s){document.querySelectorAll("#dtabs button").forEach(b=>b.classList.toggle("on",b.dataset.s===s));document.querySelectorAll(".dsec").forEach(x=>x.classList.toggle("on",x.id==="s-"+s))}
 document.querySelectorAll("#pMode button").forEach(b=>b.onclick=()=>setPMode(b.dataset.v));
+function syncUdp(pick=false){
+  const selected=pMode==="lib"?PX.find(x=>x.id===pPicked):null;
+  const unavailable=pMode==="offline"||!!$("eRelay").value.trim()||(pMode==="lib"?(!selected||selected.type!=="socks5"||!!selected.relayId||selected.udp===false):eType!=="socks5");
+  $("eUDP").disabled=unavailable;
+  if(unavailable||pick)$("eUDP").checked=!unavailable&&!!selected?.udp;
+}
+$("eRelay").addEventListener("input",()=>syncUdp());
 function setPMode(v){pMode=v;
   const off=v==="offline";$("offlineHint").hidden=!off;$("bTest").parentElement.style.display=off?"none":"";
-  $("eUDP").disabled=off;$("eRelay").disabled=off;document.querySelectorAll("#pMode button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));$("pLib").style.display=v==="lib"?"":"none";$("pCustom").style.display=v==="custom"?"":"none";$("testRes").innerHTML=""}
+  syncUdp(true);$("eRelay").disabled=off;document.querySelectorAll("#pMode button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));$("pLib").style.display=v==="lib"?"":"none";$("pCustom").style.display=v==="custom"?"":"none";$("testRes").innerHTML=""}
 document.querySelectorAll("#eType button").forEach(b=>b.onclick=()=>setEType(b.dataset.v));
-function setEType(v){eType=v;document.querySelectorAll("#eType button").forEach(b=>b.classList.toggle("on",b.dataset.v===v))}
+function setEType(v){eType=v;syncUdp();document.querySelectorAll("#eType button").forEach(b=>b.classList.toggle("on",b.dataset.v===v))}
 $("eUrl").onchange=()=>{try{const v=$("eUrl").value.trim();if(!v)return;const u=new URL(v.includes("://")?v:"socks5://"+v);
   setEType(u.protocol.startsWith("http")?"http":"socks5");$("eHost").value=u.hostname;$("ePort").value=u.port||"1080";$("eUser").value=decodeURIComponent(u.username);$("ePass").value=decodeURIComponent(u.password);$("eUrl").value="";toast("已填入")}catch(e){toast("地址格式不对")}};
 function renderPick(){
@@ -1157,7 +1195,7 @@ function renderPick(){
     <div style="text-align:right">${c.at?(c.ok?`<div class="exitip">${flag(c.country)} ${esc(c.ip)}</div><div class="sub2">${c.latency} ms${c.mbps!=null?" · "+esc(c.mbps)+" Mbps":""}</div>`:'<span class="c-bad" style="font-size:12px">不可用</span>'):'<span class="c-mute" style="font-size:12px">未检测</span>'}</div></div>`}).join(""):'<div class="empty" style="padding:24px">代理库里没有可选的代理</div>';
 }
 $("pSearch").oninput=renderPick;
-$("pPick").onclick=e=>{const it=e.target.closest(".pitem");if(it){pPicked=it.dataset.id;renderPick();$("testRes").innerHTML=""}};
+$("pPick").onclick=e=>{const it=e.target.closest(".pitem");if(it){pPicked=it.dataset.id;syncUdp(true);renderPick();$("testRes").innerHTML=""}};
 let eKind="dev";
 document.querySelectorAll("#kindCards .tc").forEach(c=>c.onclick=()=>setKind(c.dataset.k));
 function setKind(k){eKind=k;
@@ -1168,7 +1206,7 @@ async function openEditor(env){
   editing=env?env.name:null;await loadProxies(true);
   $("dTitle").textContent=env?"编辑环境 · "+env.name:"新建环境";$("bSave").textContent=env?"保存":"创建";
   $("eName").value=env?env.name:"";$("eName").disabled=!!env;$("eGroup").value=env?env.group:(grp||"");$("eNote").value=env?env.note:"";
-  $("eUDP").checked=!!(env&&env.udp);
+
   pPicked=env?env.proxyId:"";setPMode(env&&env.offline?"offline":env?(env.proxyId?"lib":"custom"):(PX.length?"lib":"custom"));
   setEType(env?env.proxy.type:"socks5");$("eHost").value=env&&!env.proxyId?env.proxy.host:"";$("ePort").value=env&&!env.proxyId?env.proxy.port:"";
   $("eUser").value=env&&!env.proxyId?env.proxy.user:"";$("ePass").value="";$("ePass").placeholder=env&&env.proxy.hasPass?"•••••• 不改就留空":"";
@@ -1176,10 +1214,10 @@ async function openEditor(env){
   $("eTz").value=env?env.tzOverride:"";$("eLang").value=env?env.acceptLanguage:"";$("eExpect").value=env?env.expectIP:"";$("eRule").value=env&&env.exitRule||"country";$("eRelay").value=env&&!env.relayId?env.relay||"":"";
   $("eScreen").value=env&&env.screen?env.screen:"";if(env&&env.screen&&$("eScreen").value!==env.screen){$("eScreen").insertAdjacentHTML("beforeend",`<option>${esc(env.screen)}</option>`);$("eScreen").value=env.screen}$("eBrowser").value=env&&env.browser||"firefox";$("personaRow").style.display=env?"":"none";EDITING=env&&env.name;$("eCpus").value=env&&env.cpus?env.cpus:"";$("eMem").value=env&&env.memory?env.memory:"4G";
   $("eAuto").checked=env?env.autostartBrowser:true;$("eFwd").checked=env?!!env.forwardLocalhost:false;$("eAwake").checked=env?!!env.keepAwake:false;$("startNowL").style.display=env?"none":"";
-  $("testRes").innerHTML="";renderPick();dtab("base");
+  $("eUDP").checked=!!(env&&env.udp);syncUdp();$("testRes").innerHTML="";renderPick();dtab("base");
   $("mask").classList.add("on");$("drawer").classList.add("on");setTimeout(()=>(env?$("eGroup"):$("eName")).focus(),250);
 }
-function closeAll(){$("nodesUrl").value="";$("nodesFile").value="";$("nativePass").textContent="";$("pxPass").value="";$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
+function closeAll(){pxSession++;clearTimeout(pxExpiry);$("nodesUrl").value="";$("nodesFile").value="";$("nativePass").textContent="";$("pxPass").value="";$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeAll()});
 function drawerProxy(){return pMode==="offline"?{offline:true,udp:false,relay:""}:pMode==="lib"?{proxyId:pPicked}:{proxy:{type:eType,host:$("eHost").value.trim(),port:$("ePort").value.trim(),user:$("eUser").value,pass:$("ePass").value}}}
 function renderTest(r){
@@ -1190,9 +1228,9 @@ function renderTest(r){
 }
 async function testDrawerProxy(){
   const p=drawerProxy();if(pMode==="lib"&&!pPicked){toast("先选一个代理");return}
-  const b=$("bTest");b.disabled=true;b.innerHTML='<span class="spin"></span> 检测中';
+  const b=$("bTest");busyButton(b,true);
   try{renderTest(await api("/api/proxies/test",Object.assign({env:editing||"",relay:$("eRelay").value.trim()},p)))}catch(e){}
-  b.disabled=false;b.textContent="检测代理";
+  busyButton(b,false);
 }
 async function pickFolder(id){const r=await api("/api/pick-folder",{start:$(id).value});if(r.ok)$(id).value=r.path;else if(r.message)toast(r.message)}
 async function saveEnv(){
@@ -1410,6 +1448,11 @@ function relayLabel(p){
   const up=p&&p.relayId&&PX.find(x=>x.id===p.relayId);
   return up?'<div class="sub2">经 '+esc(up.name||up.host+":"+up.port)+' → 落地</div>':"";
 }
+function busyButton(button,on){
+  button.disabled=on;
+  if(on)button.setAttribute("aria-busy","true");else button.removeAttribute("aria-busy");
+}
+let pxSession=0,pxExpiry;
 function editProxy(p){
   $("pxRelay").innerHTML='<option value="">不使用中转</option>'+PX.filter(x=>x.id!==p.id&&!x.relayId).map(x=>`<option value="${esc(x.id)}">${esc(x.name||x.host)} · ${esc(x.type)} ${esc(x.host)}:${x.port}</option>`).join("");
   $("pxRelay").value=p.relayId||"";
@@ -1418,15 +1461,53 @@ function editProxy(p){
   $("pxPass").value="";$("pxPass").disabled=$("pxClear").checked=false;
   $("pxPass").placeholder=p.hasPass?"留空保留，变更地址或账号需重填":"可选";
   $("pxBound").textContent=p.usedBy.length?"已绑定 "+p.usedBy.join("、")+"。改动连接信息会重启正在使用此代理的环境，请先保存工作。":"尚未绑定环境。";
-  $("pxSave").onclick=async()=>{
+  const session=++pxSession,test=$("pxTest"),save=$("pxSave"),status=$("pxFeedback");
+  const udp=$("pxUDP"),form=$("mEditProxy").querySelector(".dbody");
+  let token="",revision=0;
+  function feedback(text,style="c-mute"){status.className=style;status.textContent=text}
+  function invalidate(){
+    revision++;token="";clearTimeout(pxExpiry);save.disabled=true;
+    const disabled=$("pxType").value!=="socks5"||!!$("pxRelay").value;
+    udp.disabled=disabled;if(disabled)udp.checked=false;
+    $("pxUDPNote").textContent=disabled?"当前协议或中转仅支持 TCP":"需通过同地址中继测试";
+    feedback("保存前请先测试连接。");
+  }
+  udp.checked=p.udp??ENVS.some(e=>e.proxyId===p.id&&e.udp);busyButton(test,false);busyButton(save,false);invalidate();
+  form.oninput=form.onchange=invalidate;
+  function draft(){
     const data={id:p.id,relayId:$("pxRelay").value,pass:$("pxPass").value,clearPassword:$("pxClear").checked};
     keys.forEach(k=>data[k]=field(k).value.trim());
-    $("pxSave").disabled=true;
+    data.udp=udp.checked;return data;
+  }
+  test.onclick=async()=>{
+    if(test.disabled)return;
+    invalidate();const current=revision;
+    busyButton(test,true);feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
     try{
-      const r=await api("/api/proxies/update",data);toast(r.message);
-      if(r.ok){closeAll();await Promise.all([loadProxies(),loadEnvs()]);if(r.restarted.length)pollFast()}
-    }finally{$("pxSave").disabled=false}
+      const r=await api("/api/proxies/test-edit",draft());
+      if(session!==pxSession||current!==revision)return;
+      if(!r.ok){feedback(r.message||"测试失败","c-bad");return}
+      const c=r.check;
+      feedback(["测试通过",c.udp?"TCP + UDP":"TCP",c.ip,c.country,c.latency+" ms",c.mbps!=null?c.mbps+" Mbps":"测速未完成"].filter(Boolean).join(" · "),"c-ok");
+      token=r.testToken;save.disabled=false;
+      pxExpiry=setTimeout(()=>{if(session===pxSession){invalidate();feedback("测试已过期，请重新测试。")}},300000);
+    }catch{if(session===pxSession&&current===revision)feedback("测试失败，请重试。","c-bad")}
+    finally{if(session===pxSession)busyButton(test,false)}
   };
+  save.onclick=async()=>{
+    if(!token||save.disabled)return;
+    const data={...draft(),testToken:token};token="";clearTimeout(pxExpiry);
+    busyButton(save,true);test.disabled=true;form.inert=true;
+    try{
+      const r=await api("/api/proxies/update",data);
+      if(r.ok){
+        if(session===pxSession)closeAll();
+        toast(r.message);await Promise.all([loadProxies(),loadEnvs()]);if(r.restarted.length)pollFast()
+      }else if(session===pxSession)feedback(r.message,"c-bad")
+    }catch{if(session===pxSession)feedback("保存失败，请重新测试。","c-bad")}
+    finally{if(session===pxSession){busyButton(save,false);save.disabled=true;test.disabled=false;form.inert=false}}
+  };
+  form.inert=false;
   openModal("mEditProxy");$("pxName").focus();
 }
 function renderProxies(){
@@ -1435,14 +1516,14 @@ function renderProxies(){
   $("pxEmpty").style.display=PX.length?"none":"block";
   $("pxRows").innerHTML=list.map(p=>{const c=p.check||{};return `<tr data-id="${p.id}" class="${psel.has(p.id)?"sel":""}">
     <td><input type="checkbox" class="cb pcb" ${psel.has(p.id)?"checked":""}></td>
-    <td><button class="btn sm" data-pa="edit" title="编辑代理">${esc(p.name)||"未命名"}</button>${p.group?`<span class="tag">${esc(p.group)}</span>`:""}</td>
-    <td class="mono" style="font-size:12px">${esc(p.type.toUpperCase())}</td>
+    <td><button class="px-name" data-pa="edit" title="编辑代理">${esc(p.name)||"未命名"}</button>${p.group?`<span class="px-group">${esc(p.group)}</span>`:""}</td>
+    <td class="mono">${esc(p.type.toUpperCase())}${p.udp?'<div class="sub2">UDP</div>':""}</td>
     <td><div class="exitip">${esc(p.host)}:${p.port}</div>${relayLabel(p)}<div class="sub2">${p.user?esc(p.user)+(p.hasPass?" · ••••":""):"无认证"}</div></td>
     <td>${c.at?(c.ok?`<div class="exitip">${flag(c.country)} ${esc(c.ip)}</div><div class="sub2">${esc([c.city,c.countryName].filter(Boolean).join(", "))}</div>`:`<span class="st bad"><i></i>不可用</span><div class="sub2" title="${esc(c.error)}">${esc(c.error)}</div>`):'<span class="c-mute">未检测</span>'}</td>
-    <td class="mono" style="font-size:12px">${c.ok?`<span class="${c.latency<300?"c-ok":c.latency<800?"c-warn":"c-bad"}">${c.latency} ms</span>`:"—"}</td>
-    <td class="mono" style="font-size:12px" title="${esc(c.speedError||'1 MiB HTTPS 下载')}">${c.mbps!=null?esc(c.mbps)+" Mbps":"—"}</td>
+    <td class="mono">${c.ok?`<span class="${c.latency<300?"c-ok":c.latency<800?"c-warn":"c-bad"}">${c.latency} ms</span>`:"—"}</td>
+    <td class="mono" title="${esc(c.speedError||'1 MiB HTTPS 下载')}">${c.mbps!=null?esc(c.mbps)+" Mbps":"—"}</td>
     <td style="font-size:12px">${c.ok&&c.hosting!=null?(c.hosting?'<span class="c-warn">机房</span>':'<span class="c-ok">住宅</span>'):"—"}</td>
-    <td style="font-size:12px">${p.usedBy.length?p.usedBy.map(esc).join("、"):'<span class="c-mute">—</span>'}</td>
+    <td>${p.usedBy.length?p.usedBy.map(esc).join("、"):'<span class="c-mute">—</span>'}</td>
     <td><div class="ops"><button class="btn sm" data-pa="edit">编辑</button><button class="btn sm" data-pa="check">检测</button><button class="btn sm" data-pa="clash" title="生成 Clash 订阅，手机用同一个出口">订阅</button><button class="ib" data-pa="del" title="删除">✕</button></div></td></tr>`}).join("");
   $("pCheckSel").disabled=$("pDel").disabled=!psel.size;
 }
@@ -1452,7 +1533,11 @@ $("pxRows").addEventListener("click",async e=>{const tr=e.target.closest("tr");i
   const b=e.target.closest("[data-pa]");if(!b)return;
   if(b.dataset.pa==="edit"){editProxy(PX.find(p=>p.id===id));return}
   if(b.dataset.pa==="clash"){openClash("proxy",id);return}
-  if(b.dataset.pa==="check"){b.innerHTML='<span class="spin"></span>';await api("/api/proxies/check",{ids:[id]});loadProxies()}
+  if(b.dataset.pa==="check"){
+    if(b.disabled)return;
+    busyButton(b,true);
+    try{await api("/api/proxies/check",{ids:[id]});await loadProxies()}finally{busyButton(b,false)}
+  }
   else if(b.dataset.pa==="del"){const p=PX.find(x=>x.id===id);if(p.usedBy.length&&!confirm(`${p.usedBy.join("、")} 正在用这个代理（环境里的设置不受影响）。仍然删除？`))return;const r=await api("/api/proxies/delete",{ids:[id]});toast(r.message);psel.delete(id);loadProxies()}});
 $("pall").onchange=e=>{psel=new Set(e.target.checked?PX.map(p=>p.id):[]);renderProxies()};
 async function checkProxies(onlySel){toast("检测中…");await api("/api/proxies/check",{ids:onlySel?[...psel]:[]});await loadProxies();toast("检测完成")}
