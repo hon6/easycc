@@ -81,3 +81,58 @@ class IndependentRelayTest(unittest.TestCase):
             result = manager.check_proxy({"host":"exit.invalid", "port":1080, "relay":ref})
             self.assertFalse(result["ok"])
             dial.assert_not_called()
+
+
+class WindowsClashTests(unittest.TestCase):
+    def setUp(self):
+        import os
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        env = {"HOME": t.name, "EASYCC_WSL": "1", "EASYCC_HOME": t.name + "/用户 A/.easycc",
+               "EASYCC_WINDOWS_APPDATA": ""}
+        self.enterContext(patch.dict(os.environ, env))
+        self.enterContext(patch.object(clash, "WSL_CORE", t.name + "/missing"))
+        self.directory = Path(t.name) / "用户 A/AppData/Roaming" / clash.VERGE_DIR
+        self.directory.mkdir(parents=True)
+        self.file = self.directory / "clash-verge.yaml"
+        self.data = 'proxies:\n- {name: 节点, type: anytls, server: example.invalid, port: 443, password: secret}\n'
+
+    def test_windows_discovery_without_core(self):
+        self.file.write_text(self.data, encoding="utf-8-sig")
+        result = clash.options()
+        self.assertTrue(result["needsCore"])
+        self.assertEqual(result["nodes"][0]["type"], "anytls")
+        self.assertNotIn("secret", json.dumps(result))
+        self.assertNotIn("example.invalid", json.dumps(result))
+
+    def test_only_selected_profile(self):
+        profiles = self.directory / "profiles"
+        profiles.mkdir()
+        (profiles / "other.yaml").write_text(self.data)
+        index = self.directory / "profiles.yaml"
+        index.write_text("current: one\nitems:\n- {uid: one, file: R123.yaml}\n- {uid: two, file: other.yaml}")
+        self.assertEqual(clash.nodes(), {})
+        (profiles / "R123.yaml").write_text(self.data)
+        self.file.write_text("proxies: []")
+        self.assertEqual(len(clash.nodes()), 1)
+        index.write_text("current: one\nitems:\n- {uid: one, file: ../other.yaml}")
+        self.assertEqual(clash.nodes(), {})
+
+    def test_bad_component_is_not_installed(self):
+        import io
+        self.file.write_text(self.data)
+        with patch.object(clash.http.client, "HTTPSConnection") as connection:
+            data = io.BytesIO(b"unexpected")
+            data.status = 200
+            connection.return_value.getresponse.return_value = data
+            self.assertFalse(clash.install_component()["ok"])
+        self.assertIsNone(clash.core())
+
+    def test_existing_configuration_not_overwritten(self):
+        self.file.write_text(self.data)
+        path = Path.home() / ".local/share" / clash.VERGE_DIR / "clash-verge.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text("original")
+        with self.assertRaises(ValueError):
+            clash._legacy_link()
+        self.assertEqual(path.read_text(), "original")

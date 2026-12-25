@@ -1,6 +1,7 @@
 """Local import of Clash nodes and plain or base64 subscriptions. No provider scripts."""
 import base64
 import collections
+import os
 from pathlib import Path
 import re
 import socket
@@ -38,12 +39,29 @@ def download(url):
         return response.read(LIMIT + 1).decode("utf-8-sig")
 
 
-def local_clash():
+VERGE_DIR = "io.github.clash-verge-rev.clash-verge-rev"
+
+
+def clash_dirs():
     home = Path.home()
-    dirs = [home / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev",
-            home / ".local/share/io.github.clash-verge-rev.clash-verge-rev",
-            home / ".config/mihomo", home / ".config/clash"]
-    for d in dirs:
+    if os.environ.get("EASYCC_WSL") == "1":
+        # The launcher resolves the current Windows user's roaming directory with wslpath.
+        # Older launchers only provide <USERPROFILE>/.easycc. Never scan other users.
+        roaming = os.environ.get("EASYCC_WINDOWS_APPDATA")
+        base = os.environ.get("EASYCC_HOME")
+        if roaming and Path(roaming).is_absolute():
+            yield Path(roaming) / VERGE_DIR
+        elif base and Path(base).is_absolute() and Path(base).name == ".easycc":
+            yield Path(base).parent / "AppData/Roaming" / VERGE_DIR
+        return
+    yield home / "Library/Application Support" / VERGE_DIR
+    yield home / ".local/share" / VERGE_DIR
+    yield home / ".config/mihomo"
+    yield home / ".config/clash"
+
+
+def local_clash():
+    for d in clash_dirs():
         for filename in ["clash-verge.yaml", "config.yaml", "config.yml"]:
             p = d / filename
             if not p.is_file():

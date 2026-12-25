@@ -69,14 +69,23 @@ try {
   }
   $progressState.Step = 3
   $progressState.Text = "正在启动 Docker 和网卡组件"
+  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
   $app = (& wsl.exe -d $Distro -- wslpath -a ((Join-Path $Here "app") -replace "\\", "/")).Trim()
   $whome = (& wsl.exe -d $Distro -- wslpath -a ($env:USERPROFILE -replace "\\", "/")).Trim()
+  $roaming = (& wsl.exe -d $Distro -- wslpath -a ($env:APPDATA -replace "\\", "/") | Select-Object -Last 1)
+  if (-not $roaming -or $LASTEXITCODE -ne 0) { $roaming = "$whome/AppData/Roaming" }
   & wsl.exe -d $Distro -u root -- /sbin/easycc-wsl-boot
   & wsl.exe -d $Distro -u root -- install -m 755 "$app/../bin/easycc-gateway" /usr/local/bin/easycc-gateway
   if ($LASTEXITCODE -ne 0) { throw "网卡组件安装失败，请确认已完整解压 easyCC。" }
+  # Install on the management side even if the user already has a WSL distribution.
+  & wsl.exe -d $Distro -u root -- cmp -s "$app/../bin/easycc-mihomo" /usr/local/bin/easycc-mihomo
+  if ($LASTEXITCODE -ne 0) {
+    & wsl.exe -d $Distro -u root -- install -m 755 "$app/../bin/easycc-mihomo" /usr/local/bin/easycc-mihomo
+    if ($LASTEXITCODE -ne 0) { Say "独立中转组件安装失败，请确认已完整解压新版 easyCC。" }
+  }
   $progressState.Step = 4
   $progressState.Text = "正在打开管理界面"
-  $psi = New-Object System.Diagnostics.ProcessStartInfo "wsl.exe", "-d $Distro -u root -- env `"EASYCC_HOME=$whome/.easycc`" EASYCC_WSL=1 HOME=/root python3 -I `"$app/manager/cbox_manager.py`" --no-open"
+  $psi = New-Object System.Diagnostics.ProcessStartInfo "wsl.exe", "-d $Distro -u root -- env `"EASYCC_HOME=$whome/.easycc`" `"EASYCC_WINDOWS_APPDATA=$roaming`" EASYCC_WSL=1 HOME=/root python3 -I `"$app/manager/cbox_manager.py`" --no-open"
   $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
   $p = [System.Diagnostics.Process]::Start($psi)
 

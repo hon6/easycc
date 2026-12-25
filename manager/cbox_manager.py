@@ -271,6 +271,8 @@ def cli_env():
         env["EASYCC_RUNTIME"] = rt
     env["EASYCC_ARCH"] = settings().get("arch", "amd64")
     env["EASYCC_HOME"] = BASE
+    if IS_WSL and updates.ACTIVE:
+        cbox_clash.forwarder_env(env)
     return env
 
 
@@ -3194,6 +3196,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/envs":
             return self.send(200, list_envs())
+        if u.path == "/api/proxies/clash-core":
+            return self.send(200, cbox_clash.component_status())
         if u.path == "/api/proxies/clash-nodes":
             return self.send(200, cbox_clash.options())
         if u.path == "/api/proxies":
@@ -3374,6 +3378,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, result)
         if path == "/api/proxies/check":
             return self.send(200, check_proxies(b.get("ids") or []))
+        if path == "/api/proxies/clash-core":
+            return self.send(200, cbox_clash.install_component())
         if path == "/api/proxies/import":
             return self.send(200, import_proxies(b))
         if path == "/api/proxies/test":

@@ -1,6 +1,8 @@
 """Read local nodes and run a dedicated host-only Mihomo instance for one hop."""
 import contextlib
+import gzip
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,10 +12,11 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
-from cbox_import import LIMIT, SafeConfig, yaml
+from cbox_import import LIMIT, SafeConfig, VERGE_DIR, clash_dirs, yaml
 
 PREFIX = "clash:"
 SUFFIX = ".node.easycc.invalid"
@@ -21,7 +24,119 @@ TYPES = {"vless", "vmess", "trojan", "ss", "ssr", "hysteria", "hysteria2", "tuic
 MISSING = "所选 Clash 节点已变更或不可用，请重新选择并测试"
 
 
+WSL_CORE = "/usr/local/bin/easycc-mihomo"
+
+
+# Windows 0.10.5/6 run the unpatched port forwarder from the original application.
+# Offer an optional, verified relay component only in the dedicated WSL distribution.
+COMPONENT = "https://easycc.betac.cn/releases/components/mihomo/1.19.36/"
+ARCHIVE_SHA = "fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69"
+ARCHIVE_SIZE = 25160087
+_install_lock = threading.Lock()
+_downloaded = 0
+
+
+def _component_dir():
+    return Path.home() / ".local/share/easycc/relay/1.19.36"
+
+
+def _legacy_link():
+    # Do not copy secrets or overwrite an existing Clash installation.
+    folder = Path.home() / ".local/share" / VERGE_DIR
+    source = config_path()
+    if not source:
+        raise ValueError(MISSING)
+    link = folder / "clash-verge.yaml"
+    active = _component_dir() / "active.yaml"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not os.path.lexists(link):
+        try:
+            link.symlink_to(active)
+        except FileExistsError:
+            pass
+    if not link.is_symlink() or os.readlink(link) != str(active):
+        raise ValueError("WSL 内已有独立的 Clash 配置，未覆盖。请使用新版 Windows 完整安装包。")
+    if active.is_symlink() and os.readlink(active) == str(source):
+        return
+    tmp = active.with_name("link-" + secrets.token_hex(8))
+    try:
+        tmp.symlink_to(source)
+        tmp.replace(active)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def forwarder_env(env):
+    if os.environ.get("EASYCC_WSL") != "1":
+        return
+    root = _component_dir()
+    if os.access(root / "mihomo", os.X_OK):
+        env["PATH"] = str(root) + os.pathsep + env.get("PATH", "")
+        try:
+            _legacy_link()
+        except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+            # The original forwarder keeps the network offline if the node is missing.
+            pass
+
+
+def component_status():
+    return {"busy": _install_lock.locked(), "received": _downloaded, "total": ARCHIVE_SIZE}
+
+
+def install_component():
+    global _downloaded
+    if os.environ.get("EASYCC_WSL") != "1" or not nodes():
+        return {"ok": False, "message": "请先在 Windows Clash Verge 中启用订阅。"}
+    if not _install_lock.acquire(False):
+        return {"ok": False, "message": "中转组件正在安装，请稍后刷新节点。"}
+    try:
+        _downloaded = 0
+        root = _component_dir()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as d:
+            archive = Path(d) / "core.gz"
+            digest = hashlib.sha256()
+            conn = http.client.HTTPSConnection("easycc.betac.cn", timeout=30)
+            try:
+                conn.request("GET", urlsplit(COMPONENT).path + "core.gz")
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise OSError("download failed")
+                with archive.open("wb") as stream:
+                    while True:
+                        chunk = response.read(128 * 1024)
+                        if not chunk:
+                            break
+                        if _downloaded + len(chunk) > ARCHIVE_SIZE:
+                            raise ValueError("中转组件大小异常，已取消安装。")
+                        stream.write(chunk)
+                        digest.update(chunk)
+                        _downloaded += len(chunk)
+            finally:
+                conn.close()
+            if _downloaded != ARCHIVE_SIZE or digest.hexdigest() != ARCHIVE_SHA:
+                raise ValueError("中转组件校验未通过，请重试。")
+            binary = Path(d) / "mihomo"
+            with gzip.open(archive, "rb") as src, binary.open("wb") as dest:
+                shutil.copyfileobj(src, dest)
+            binary.chmod(0o700)
+            _legacy_link()
+            binary.replace(root / "mihomo")
+        return {"ok": True}
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc)}
+    except (OSError, http.client.HTTPException, yaml.YAMLError, TypeError, RecursionError):
+        return {"ok": False, "message": "中转组件安装失败，请检查网络和磁盘空间后重试。"}
+    finally:
+        _install_lock.release()
+
+
 def core():
+    if os.environ.get("EASYCC_WSL") == "1":
+        for binary in (WSL_CORE, str(_component_dir() / "mihomo")):
+            if os.access(binary, os.X_OK):
+                return binary
+        return None
     for name in ("verge-mihomo", "verge-mihomo-alpha"):
         p = Path("/Applications/Clash Verge.app/Contents/MacOS") / name
         if p.is_file() and os.access(p, os.X_OK):
@@ -29,42 +144,90 @@ def core():
     return shutil.which("mihomo")
 
 
+def _load(path):
+    with path.open("rb") as stream:
+        raw = stream.read(LIMIT + 1)
+    if len(raw) > LIMIT:
+        raise ValueError("configuration too large")
+    data = yaml.load(raw.decode("utf-8-sig"), Loader=SafeConfig)
+    if not isinstance(data, dict):
+        raise ValueError("invalid configuration")
+    return data
+
+
+def _active_profile(directory):
+    index = directory / "profiles.yaml"
+    if not index.is_file():
+        return None
+    data = _load(index)
+    current = data.get("current")
+    if not isinstance(current, str) or not current:
+        return None
+    for item in data.get("items") or []:
+        if not isinstance(item, dict) or item.get("uid") != current:
+            continue
+        filename = item.get("file")
+        if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.ya?ml", filename):
+            return None
+        folder = directory / "profiles"
+        path = folder / filename
+        if not folder.is_symlink() and not path.is_symlink() and path.is_file():
+            return path
+    return None
+
+
 def config_path():
-    home = Path.home()
-    for path in ("Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
-                 ".local/share/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
-                 ".config/mihomo/config.yaml", ".config/clash/config.yaml"):
-        if (home / path).is_file():
-            return home / path
+    for directory in clash_dirs():
+        for name in ("clash-verge.yaml", "config.yaml", "config.yml"):
+            path = directory / name
+            if path.is_file():
+                if os.environ.get("EASYCC_WSL") == "1" and name == "clash-verge.yaml" and not _load(path).get("proxies"):
+                    return _active_profile(directory) or path
+                return path
+        if os.environ.get("EASYCC_WSL") == "1":
+            return _active_profile(directory)
 
 
-def nodes():
+def _read_nodes():
+    windows = os.environ.get("EASYCC_WSL") == "1"
     try:
         path = config_path()
-        if not path or path.stat().st_size > LIMIT:
-            return {}
-        data = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=SafeConfig)
+        if not path:
+            return {}, ("未找到 Windows Clash Verge 配置，请在当前用户下启用订阅并刷新。" if windows else "未找到本机 Clash 配置")
+        data = _load(path)
         result = {}
-        for p in data.get("proxies", []):
-            if not isinstance(p, dict) or p.get("type") not in TYPES or not p.get("server") or not p.get("port"):
+        for p in data.get("proxies") or []:
+            if not isinstance(p, dict) or not isinstance(p.get("type"), str) or p["type"] not in TYPES or not p.get("server") or not p.get("port"):
                 continue
             if not isinstance(p.get("name"), str) or not p["name"].strip():
                 continue
             if any(p.get(k) for k in ("dialer-proxy", "interface-name", "routing-mark", "plugin",
                                       "certificate", "private-key", "ip-version-force")):
                 continue
-            key = hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
+            try:
+                key = hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
+            except (TypeError, ValueError):
+                continue
             result[PREFIX + key] = p
-        return result
-    except Exception:
-        return {}
+        return result, "" if result else "已读取配置，未找到可独立运行的节点，请检查当前订阅。"
+    except OSError:
+        return {}, "无法读取 Clash 配置，请检查文件权限。"
+    except (ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return {}, "Clash 配置格式不支持或超过 2 MiB，请检查当前配置。"
+
+
+def nodes():
+    return _read_nodes()[0]
 
 
 def options():
-    if not core():
+    entries, message = _read_nodes()
+    items = [{"id": k, "name": v["name"], "type": v["type"]} for k, v in entries.items()]
+    if items and not core():
+        if os.environ.get("EASYCC_WSL") == "1":
+            return {"nodes": items, "needsCore": True, "message": "已读取 %d 个节点。首次使用请安装独立中转组件。" % len(items)}
         return {"nodes": [], "message": "未找到本机 Mihomo 内核"}
-    items = [{"id": k, "name": v["name"], "type": v["type"]} for k, v in nodes().items()]
-    return {"nodes": items, "message": "" if items else "未找到可独立运行的本地节点"}
+    return {"nodes": items, "message": message}
 
 
 def reference(key):

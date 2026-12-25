@@ -888,8 +888,14 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
       <div class="f"><label>服务器地址</label><input class="in" id="pxHost"></div><div class="f"><label>端口</label><input class="in" id="pxPort" inputmode="numeric" maxlength="5"></div></div>
     <div class="g2"><div class="f"><label>用户名</label><input class="in" id="pxUser" autocomplete="off"></div><div class="f"><label>密码</label><input class="in" type="password" autocomplete="new-password" id="pxPass"></div></div>
     <label class="row"><input class="cb" id="pxClear" type="checkbox" onchange="$('pxPass').disabled=this.checked">清除已保存的密码</label>
-    <div class="f" style="margin-top:14px"><label for="pxRelay">链式代理 · 上游中转</label><select class="in" id="pxRelay"></select>
-    <p class="help" id="pxRelayHint"></p></div>
+    <div class="f" style="margin-top:14px"><div class="row"><label for="pxRelay">链式代理 · 上游中转</label><span class="spacer"></span><button type="button" class="btn sm" id="pxRefresh">刷新节点</button></div><select class="in" id="pxRelay"></select>
+    <p class="help" id="pxRelayHint"></p>
+    <div id="pxInstallBox" hidden>
+      <button type="button" class="btn sm" id="pxInstall">安装独立中转组件（24 MB）</button>
+      <span class="help" id="pxInstallStatus" role="status"></span>
+      <p class="help">Mihomo 仅安装在 easyCC 的 WSL 管理端，不修改 Windows Clash 设置。
+      <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/LICENSE" target="_blank" rel="noopener">许可</a> · <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/source.tar.gz" target="_blank" rel="noopener">源码</a></p>
+    </div></div>
     <label class="row"><input type="checkbox" class="cb" id="pxUDP">支持 UDP<span class="c-mute" id="pxUDPNote"></span></label>
     <p class="help" id="pxBound"></p>
     <div role="status" aria-live="polite" id="pxFeedback"></div>
@@ -1601,7 +1607,9 @@ function busyButton(button,on){
 let pxSession=0,pxExpiry;
 function editProxy(p){
   const select=$("pxRelay"),hint=$("pxRelayHint"),independent=id=>id?.startsWith("clash:");
-  let nodes=[],nodeError="";
+  let nodes=[],nodeError="",needsCore=false;
+  const install=$("pxInstall"),installStatus=$("pxInstallStatus");
+  $("pxInstallBox").hidden=true;busyButton(install,false);installStatus.textContent="";
   function relayChoices(id){
     const library=PX.filter(x=>x.id!==p.id&&!x.relayId);
     function group(name,items,label){
@@ -1620,9 +1628,10 @@ function editProxy(p){
   }
   function explainRelay(){
     const id=select.value;
-    hint.textContent=independent(id)?(nodes.some(n=>n.id===id)?"仅此代理使用该节点。电脑 Clash 保持原线路，节点断开不回退。":"未找到该独立节点，请重新选择并测试。")
+    if(needsCore&&independent(id)){hint.textContent=nodeError;return}
+    hint.textContent=independent(id)?(nodes.some(n=>n.id===id)?"仅此代理使用该节点。电脑 Clash 保持原线路，节点断开不回退。":nodeError||"未找到该独立节点，请重新选择并测试。")
       :id?"使用代理库中的中转。本机 Clash 端口会跟随电脑的选择。"
-      :(nodeError||"可直接选择 Clash 独立节点，或使用代理库里的中转。");
+      :(nodeError||(nodes.length?`已读取 ${nodes.length} 个 Clash 独立节点，可在上方选择。`:"正在读取本机 Clash 节点…"));
   }
   relayChoices(p.relayId);
   const keys=["name","group","type","host","port","user"],field=k=>$("px"+k[0].toUpperCase()+k.slice(1));
@@ -1633,10 +1642,41 @@ function editProxy(p){
   const session=++pxSession,test=$("pxTest"),save=$("pxSave"),status=$("pxFeedback");
   const udp=$("pxUDP"),form=$("mEditProxy").querySelector(".dbody");
   let token="",revision=0;
-  api("/api/proxies/clash-nodes").then(r=>{
-    if(session!==pxSession)return;
-    nodes=r.nodes||[];nodeError=r.message||"";relayChoices(select.value);
-  }).catch(()=>{if(session===pxSession){nodeError="读取本地 Clash 节点失败";explainRelay()}});
+  const refresh=$("pxRefresh");
+  async function loadNodes(){
+    busyButton(refresh,true);
+    try{
+      const r=await api("/api/proxies/clash-nodes");
+      if(session!==pxSession)return;
+      needsCore=!!r.needsCore;$("pxInstallBox").hidden=!needsCore;
+      nodes=r.nodes||[];nodeError=r.message||"";relayChoices(select.value);
+    }catch{
+      if(session===pxSession){nodes=[];nodeError="读取本地 Clash 节点失败";relayChoices(select.value)}
+    }finally{if(session===pxSession)busyButton(refresh,false)}
+  }
+  install.onclick=async()=>{
+    if(install.disabled)return;
+    busyButton(install,true);refresh.disabled=true;invalidate();
+    installStatus.textContent="正在下载…";
+    const timer=setInterval(async()=>{
+      if(session!==pxSession){clearInterval(timer);return}
+      try{
+        const r=await api("/api/proxies/clash-core");
+        if(r.busy&&session===pxSession&&install.disabled)
+          installStatus.textContent=r.received===r.total?"正在校验…":`已下载 ${(r.received/1048576).toFixed(1)} / 24 MB`;
+      }catch{}
+    },900);
+    try{
+      const r=await api("/api/proxies/clash-core",{});
+      if(session!==pxSession)return;
+      if(!r.ok){installStatus.textContent=r.message||"安装失败，请重试";return}
+      await loadNodes();
+      if(session===pxSession)feedback("组件已安装，请选择节点并测试连接。","c-ok");
+    }catch{if(session===pxSession)installStatus.textContent="网络连接中断，请刷新节点或重试。"}
+    finally{clearInterval(timer);if(session===pxSession){busyButton(install,false);refresh.disabled=false}}
+  };
+  refresh.onclick=()=>{invalidate();loadNodes()};
+  loadNodes();
   select.onchange=explainRelay;
   function feedback(text,style="c-mute"){status.className=style;status.textContent=text}
   function invalidate(){
@@ -1655,6 +1695,7 @@ function editProxy(p){
   }
   test.onclick=async()=>{
     if(test.disabled)return;
+    if(needsCore&&independent(select.value)){feedback("请先安装独立中转组件。","c-warn");return}
     invalidate();const current=revision;
     busyButton(test,true);feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
     try{

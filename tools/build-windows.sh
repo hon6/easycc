@@ -62,6 +62,31 @@ find "$P/app" -type d -name __pycache__ -prune -exec rm -rf {} +
 cp "$HERE/THIRD_PARTY_NOTICES" "$P/app/"
 mkdir -p "$P/app/tools"; cp "$HERE/tools/oci-fetch.py" "$HERE/tools/oci-to-docker.py" "$HERE/tools/base-image.py" "$P/app/tools/"
 
+
+# Standalone WSL relay only. Keep both the binary and corresponding source out of app/image.
+say "独立中转组件"
+MH_VER=1.19.36
+MH_CACHE="${MIHOMO_CACHE:-$HOME/.cache/easycc-build/mihomo-$MH_VER}"
+mkdir -p "$MH_CACHE" "$P/third-party/mihomo"
+fetch_checked() {
+  local file="$1" digest="$2" url="$3"
+  if [ ! -f "$file" ]; then
+    curl -fsSL --retry 3 --max-time 300 --proto '=https' --proto-redir '=https' -o "$file.tmp" "$url"
+    echo "$digest  $file.tmp" | sha256sum -c -
+    mv "$file.tmp" "$file"
+  fi
+  echo "$digest  $file" | sha256sum -c -
+}
+fetch_checked "$MH_CACHE/core.gz" fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69 \
+  "https://github.com/MetaCubeX/mihomo/releases/download/v$MH_VER/mihomo-linux-amd64-compatible-v$MH_VER.gz"
+fetch_checked "$MH_CACHE/source.tar.gz" 5aa7833cb1aa17b39131f6423da2c87180d7a7e18a556634b3339b809b00122a \
+  "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/refs/tags/v$MH_VER"
+gzip -dc "$MH_CACHE/core.gz" > "$P/bin/easycc-mihomo"
+chmod 755 "$P/bin/easycc-mihomo"
+cp "$MH_CACHE/source.tar.gz" "$P/third-party/mihomo/mihomo-$MH_VER.tar.gz"
+tar xOzf "$MH_CACHE/source.tar.gz" "mihomo-$MH_VER/LICENSE" > "$P/third-party/mihomo/LICENSE"
+echo "Mihomo v$MH_VER (unmodified), MetaCubeX contributors. Source and license in third-party/mihomo. https://github.com/MetaCubeX/mihomo/releases/tag/v$MH_VER" >> "$P/app/THIRD_PARTY_NOTICES"
+
 say "Windows 启动器"
 cp "$HERE/tools/easyCC.ps1" "$P/easyCC.ps1"
 cat > "$P/easyCC.cmd" <<'EOF'
