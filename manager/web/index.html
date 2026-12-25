@@ -698,6 +698,17 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
     <section class="page" id="p-settings" style="flex-direction:column;height:100%">
       <div class="head"><h1>设置</h1></div>
       <div class="content"><div class="sgrid">
+        <div class="card" style="grid-column:1/-1">
+          <div class="row" style="flex-wrap:wrap">
+            <strong>客户端热更新</strong><span class="mono c-mute" id="hotVersion">—</span><span class="spacer"></span>
+            <label class="row help"><input class="cb" type="checkbox" id="hotAuto">启动时检查</label>
+            <button class="btn" id="hotRollback" style="display:none">回退上一版</button>
+            <button class="btn" id="hotCheck">检查更新</button>
+            <button class="btn pri" id="hotApply" style="display:none">立即更新</button>
+          </div>
+          <div class="help" style="margin-top:var(--sp-2)">更新管理界面和后台服务，虚拟机继续运行。应用补丁时页面会自动刷新。</div>
+          <div class="help" role="status" id="hotMessage" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+        </div>
         <div class="card"><h3>容器运行时</h3>
           <div class="f"><label>使用哪个运行时</label><select class="in" id="sRt"><option value="auto">自动（Mac 使用 easyCC 虚拟机）</option><option value="vm">easyCC 虚拟机（macOS 12 起）</option><option value="docker">Docker / OrbStack</option><option value="podman">Podman</option></select></div>
           <div class="kv"><div>当前</div><div id="sRtNow">—</div><div>状态</div><div id="sRtState">—</div></div>
@@ -998,7 +1009,7 @@ const ICON={
 /* ---------- 导航 ---------- */
 function go(p){document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("on",b.dataset.p===p));
   document.querySelectorAll(".page").forEach(x=>{const on=x.id==="p-"+p;x.classList.toggle("on",on);x.style.display=on?"flex":"none"});
-  if(p==="proxies")loadProxies();if(p==="jobs")loadJobs();if(p==="cloud")loadCloud();if(p==="settings"){loadSystem();loadStorage().catch(()=>{})}
+  if(p==="proxies")loadProxies();if(p==="jobs")loadJobs();if(p==="cloud")loadCloud();if(p==="settings"){loadHotStatus();loadSystem();loadStorage().catch(()=>{})}
   try{localStorage.setItem("cbox-mgr-page",p)}catch(e){}}
 document.querySelectorAll("#nav button").forEach(b=>b.onclick=()=>go(b.dataset.p));
 
@@ -1116,7 +1127,14 @@ $("envRows").addEventListener("click",async e=>{
   const b=e.target.closest("[data-a]");if(!b)return;const a=b.dataset.a;
   if(a==="start"){await act(n,"start");toast("已加入任务：启动 "+n)}
   else if(a==="admin"){window.open(env.adminURL,"_blank");api(`/api/envs/${n}/opened`,{})}
-  else if(a==="desktop"){window.open(env.desktopURL,"easycc_desktop_"+n);api(`/api/envs/${n}/opened`,{})}
+  else if(a==="desktop"){
+    // The Mac app restores native windows itself. A named WebKit target can stay hidden after close.
+    const native=!!window.webkit?.messageHandlers?.cboxopen;
+    const child=window.open(env.desktopURL,native?"_blank":"easycc_desktop_"+n);
+    if(!native&&!child){toast("桌面窗口被拦截，请允许本站打开弹窗");return}
+    if(!native)child.focus();
+    api(`/api/envs/${n}/opened`,{});
+  }
   else if(a==="link"){openUrlModal("",n)}
   else if(a==="kiteline"){openKiteline(n,false)}
   else if(a==="cloud"){if(!ACCT||!ACCT.loggedIn){openLogin();return}const r=await api(`/api/envs/${n}/cloud-push`,{});toast(r.ok?"开始同步 "+n+" 到云端":r.message);if(r.ok){pollFast();loadJobs()}}
@@ -1598,8 +1616,57 @@ async function showLog(id){logJob=id;openModal("mLog");const f=async()=>{const j
   await f();clearInterval(logTimer);logTimer=setInterval(f,1000)}
 
 /* ---------- 设置 ---------- */
+let hotOffer=null,hotBusy=false;
+async function loadHotStatus(){
+  if(hotBusy)return;
+  try{
+    const r=await api("/api/updates");
+    if(hotBusy)return;
+    $("hotVersion").textContent="v"+r.version+(r.revision?" · 补丁 "+r.revision:"");
+    $("hotRollback").style.display=r.rollback?"":"none";
+    if(!hotOffer)$("hotMessage").textContent=r.notice||"";
+  }catch(e){$("hotMessage").textContent="无法读取更新状态"}
+}
+async function hotAction(action,button,auto=false){
+  if(hotBusy)return;
+  if(action==="rollback"&&!confirm("回退到上一版管理服务并刷新页面？运行中的虚拟机不受影响。"))return;
+  if(action==="apply"&&!confirm("安装补丁 "+hotOffer.revision+" 并刷新页面？请先保存尚未提交的修改。"))return;
+  const msg=$("hotMessage"),controls=[$("hotCheck"),$("hotApply"),$("hotRollback")];
+  hotBusy=true;controls.forEach(b=>b.disabled=true);busyButton(button,true);
+  msg.textContent=action==="check"?"正在检查更新…":action==="apply"?"正在下载并验证签名…":"正在验证上一版…";
+  try{
+    const r=await api("/api/updates/"+action,action==="apply"?{revision:hotOffer.revision}:{});
+    if(!r.ok){msg.textContent=r.message||"更新失败";return}
+    if(action==="check"){
+      hotOffer=r.available?r:null;
+      if(auto&&hotOffer)toast("有新的客户端补丁，可在设置中安装");
+      $("hotApply").style.display=hotOffer?"":"none";
+      msg.textContent=r.available?"可安装补丁 "+r.revision+" · "+r.notes:r.message;
+      return;
+    }
+    msg.textContent="正在重载管理服务…";
+    for(let i=0;i<60;i++){
+      await new Promise(resolve=>setTimeout(resolve,400));
+      try{
+        const state=await api("/api/updates");
+        if(state.session&&state.session!==r.session){location.reload();return}
+      }catch(e){}
+    }
+    msg.textContent="未能确认切换结果，请重新打开客户端查看当前版本。";
+  }catch(e){msg.textContent="管理服务暂时不可用，请稍后重试"}
+  finally{hotBusy=false;busyButton(button,false);controls.forEach(b=>b.disabled=false)}
+}
+$("hotAuto").onchange=async()=>{
+  const enabled=$("hotAuto").checked;
+  try{await api("/api/settings",{checkHotfix:enabled});toast("已保存")}
+  catch(e){$("hotAuto").checked=!enabled;toast("保存失败")}
+};
+$("hotCheck").onclick=e=>hotAction("check",e.currentTarget);
+$("hotApply").onclick=e=>hotAction("apply",e.currentTarget);
+$("hotRollback").onclick=e=>hotAction("rollback",e.currentTarget);
 async function loadSystem(){
   SYS=await api("/api/system");
+  $("hotAuto").checked=!!SYS.checkHotfix;
   $("sRt").value=SYS.runtimeSetting;$("sRtNow").textContent=SYS.runtime||"未找到";$("sRtState").innerHTML=SYS.runtimeError?`<span class="c-bad">${esc(SYS.runtimeError)}</span>`:'<span class="c-ok">正常</span>';
   document.querySelectorAll("#sArch button").forEach(b=>b.classList.toggle("on",b.dataset.v===SYS.arch));
   $("sImg").innerHTML=SYS.image?'<span class="c-ok">已构建 easycc:latest</span>':'<span class="c-warn">还没有构建</span>';
@@ -1671,6 +1738,7 @@ async function tick(){
   setTimeout(tick,Date.now()<fastUntil?1500:6000);
 }
 (async()=>{await loadSystem().catch(()=>{});await loadProxies(true).catch(()=>{});
+  if(SYS.checkHotfix)setTimeout(()=>hotAction("check",$("hotCheck"),true),1200);
   if(location.pathname==="/open"){const u=new URLSearchParams(location.search).get("url")||"";history.replaceState(null,"","/");
     go("envs");await loadEnvs();tick();openUrlModal(u);return}
   let p="envs";try{p=location.hash.slice(1)||localStorage.getItem("cbox-mgr-page")||"envs"}catch(e){}

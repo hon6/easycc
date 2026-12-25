@@ -29,6 +29,11 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import cbox_updates as updates  # noqa: E402
+if __name__ == "__main__":
+    updates.boot()
+# Native tools and the VM image always come from the original application.
+HERE = str(updates.HERE)
 import cbox_transfer  # noqa: E402
 import cbox_clash  # noqa: E402
 import cbox_cloud  # noqa: E402
@@ -1410,6 +1415,7 @@ def clone_env(name, b):
 # ---------------- 任务队列 ----------------
 
 _jobs = {}
+_writing = 0
 _jobs_lock = threading.Lock()
 _queue_lock = threading.Lock()   # 同一时间只跑一个启动 / 构建，避免把机器压垮
 
@@ -1430,6 +1436,8 @@ def start_job(kind, name="", arg=""):
     job = {"id": jid, "kind": kind, "env": name, "arg": arg, "state": "queued", "lines": [], "code": None,
            "title": "%s%s" % (JOB_TITLES.get(kind, kind), (" · " + name) if name else ""), "createdAt": time.time(), "endedAt": 0}
     with _jobs_lock:
+        if updates.RELOADING:
+            raise RuntimeError("正在切换版本")
         _jobs[jid] = job
         # 只留最近 60 个
         for old in sorted(_jobs.values(), key=lambda j: j["createdAt"])[:-60]:
@@ -2299,6 +2307,7 @@ def system_info():
             "available": [r for r in ("container", "docker", "podman") if shutil.which(r) or FAKE] + (["vm"] if app_vm() else []), "fake": FAKE,
             "port": settings().get("port"), "imageURL": settings().get("imageURL", ""), "imageSHA256": settings().get("imageSHA256", ""),
             "elastic": settings().get("elastic", True) is not False, "autoSleep": sleep_minutes(),
+            "checkHotfix": settings().get("checkHotfix") is True,
             "telemetry": settings().get("telemetry", True) is not False}
 
 
@@ -3014,9 +3023,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             return self.send(403, "请从 easycc ui 打开客户端", "text/plain; charset=utf-8")
         if u.path == "/qrcode.js":
-            return self.send(200, open(os.path.join(HERE, "web", "qrcode.js"), encoding="utf-8").read(), "text/javascript; charset=utf-8")
+            return self.send(200, updates.asset("web/qrcode.js"), "text/javascript; charset=utf-8")
         if u.path in ("/", "/open"):
-            return self.send(200, open(os.path.join(HERE, "web", "index.html"), encoding="utf-8").read(), "text/html; charset=utf-8")
+            return self.send(200, updates.asset("web/index.html"), "text/html; charset=utf-8")
         if u.path.startswith("/download/"):
             cleanup_transfers()
             item = _downloads.pop(u.path.rsplit("/", 1)[1], None)
@@ -3050,6 +3059,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, cloud_envs())
         if u.path == "/api/cloud/plans":
             return self.send(200, cloud_call(cloud().plans))
+        if u.path == "/api/updates":
+            return self.send(200, updates.status())
         if u.path == "/api/system":
             return self.send(200, system_info())
         m = re.match(r"^/api/envs/([A-Za-z0-9_-]+)/kiteline$", u.path)
@@ -3060,7 +3071,43 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, ports_info(m.group(1)))
         self.send(404, {"error": "not found"})
 
+    def update_client(self, action, body):
+        if not updates.LOCK.acquire(blocking=False):
+            return self.send(200, {"ok": False, "message": "已有更新任务正在进行"})
+        try:
+            result = updates.prepare(action, body.get("revision"))
+            if action == "check":
+                return self.send(200, result)
+            with _jobs_lock:
+                if (_writing != 1 or updates.RELOADING or
+                        any(j["state"] in ("queued", "running") for j in _jobs.values())):
+                    raise updates.UpdateError("有任务正在运行，请在完成后重试")
+                updates.save(result)
+                updates.RELOADING = True
+            try:
+                self.send(200, {"ok": True, "reloading": True, "session": updates.SESSION})
+            finally:
+                self.server.shutdown()
+        except updates.UpdateError as exc:
+            return self.send(200, {"ok": False, "message": str(exc)})
+        except Exception:
+            return self.send(200, {"ok": False, "message": "无法下载或验证更新，请检查网络和磁盘空间"})
+        finally:
+            updates.LOCK.release()
+
     def do_POST(self):
+        global _writing
+        with _jobs_lock:
+            if updates.RELOADING:
+                return self.send(503, {"ok": False, "message": "正在切换版本"})
+            _writing += 1
+        try:
+            self.post_request()
+        finally:
+            with _jobs_lock:
+                _writing -= 1
+
+    def post_request(self):
         if not self.authed() or self.headers.get("X-CBox") != "1":
             return self.send(403, {"error": "未授权"})
         n = int(self.headers.get("Content-Length") or 0)
@@ -3076,6 +3123,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             b = {}
         path = urlsplit(self.path).path
+        if path in ("/api/updates/check", "/api/updates/apply", "/api/updates/rollback"):
+            if not isinstance(b, dict):
+                return self.send(400, {"ok": False})
+            return self.update_client(path.rsplit("/", 1)[1], b)
         m = re.match(r"^/api/envs/([A-Za-z0-9_-]+)/([a-z-]+)$", path)
         if path == "/api/envs":
             return self.send(200, create_env(b))
@@ -3224,6 +3275,8 @@ class Handler(BaseHTTPRequestHandler):
                 up["elastic"] = b["elastic"]
             if b.get("autoSleep") in (0, 15, 30, 60, 120):
                 up["autoSleep"] = b["autoSleep"]
+            if isinstance(b.get("checkHotfix"), bool):
+                up["checkHotfix"] = b["checkHotfix"]
             if isinstance(b.get("telemetry"), bool):
                 up["telemetry"] = b["telemetry"]
             if "imageURL" in b:
@@ -3259,11 +3312,20 @@ def main():
     os.makedirs(BASE, exist_ok=True)
     os.chmod(BASE, 0o700)
     saved = settings().get("port") or 17680
-    port = int(os.environ.get("CBOX_MANAGER_PORT") or 0) or free_port(saved)
+    inherited = os.environ.pop("EASYCC_RELOAD_SOCKET", "")
+    if inherited:
+        listener = socket.socket(fileno=int(inherited))
+        listener.set_inheritable(False)
+        port = listener.getsockname()[1]
+    else:
+        port = int(os.environ.get("CBOX_MANAGER_PORT") or 0) or free_port(saved)
     if not os.environ.get("CBOX_MANAGER_PORT") and port != settings().get("port"):
         save_settings({"port": port})
     url = "http://127.0.0.1:%d/login?k=%s" % (port, token())
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler, bind_and_activate=not inherited)
+    if inherited:
+        server.socket.close()
+        server.socket = listener
     with open(os.path.join(BASE, "manager.url"), "w") as f:
         f.write(url)
     os.chmod(os.path.join(BASE, "manager.url"), 0o600)
@@ -3277,6 +3339,10 @@ def main():
     if "--no-open" not in sys.argv:
         threading.Thread(target=open_window, args=(url,), daemon=True).start()
     server.serve_forever()
+    if updates.RELOADING:
+        server.socket.set_inheritable(True)
+        os.environ["EASYCC_RELOAD_SOCKET"] = str(server.socket.fileno())
+        updates.reload_manager()
 
 
 def open_window(url):

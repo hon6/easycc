@@ -63,25 +63,25 @@ cat > "$R/bin/easycc-server" <<'LAUNCH'
 # 由 EasyCC 原生外壳调用：拉起 App 自带的容器运行时，再启动管理服务（第一行输出客户端地址）
 #   easycc-server --runtime-only   只拉起容器运行时（客户端更改存储位置后用）
 R="$(cd "$(dirname "$0")/.." && pwd)"
-SUP="$HOME/Library/Application Support/easyCC"
+LOGS="$HOME/Library/Logs/easyCC"
 # 存储位置在外置盘、盘没接上：提示接上后重试（不能在这时建空目录，否则数据「消失」）
 while :; do
   miss=""
-  for d in "$HOME/.easycc" "$SUP" "$SUP/container"; do [ -L "$d" ] && [ ! -e "$d" ] && miss="$(readlink "$d")" && break; done
+  for d in "$HOME/.easycc"; do [ -L "$d" ] && [ ! -e "$d" ] && miss="$(readlink "$d")" && break; done
   [ -z "$miss" ] && break
   [ "${1:-}" = --runtime-only ] && { echo "存储位置不可用：$miss" >&2; exit 1; }
   b="$(osascript -e "button returned of (display dialog \"easyCC 的存储位置不可用：\n$miss\n\n外置盘没接上？接上后点「重试」。\" buttons {\"退出\", \"重试\"} default button \"重试\" with icon caution with title \"easyCC\")" 2>/dev/null)"
   [ "$b" = 重试 ] || exit 1
 done
-mkdir -p "$SUP/container" "$SUP/logs" "$HOME/.easycc"
-exec 2>>"$SUP/logs/launcher.log"
+mkdir -p "$LOGS" "$HOME/.easycc"
+exec 2>>"$LOGS/launcher.log"
 echo "---- $(date '+%F %T') 启动 ${1:-}" >&2
 export LANG="${LANG:-en_US.UTF-8}"
 export PATH="$R/bin:$R/python/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export EASYCC_PYTHON="$R/python/bin/python3"
 [ "${1:-}" = --runtime-only ] && exit 0
-# 编译缓存（__pycache__）放到应用程序支持目录：往 App 包里写文件会让签名失效
-exec "$R/python/bin/python3" -I -X pycache_prefix="$SUP/pycache" "$R/app/manager/cbox_manager.py" "$@"
+# 缓存单独放在本机，不写入已签名的应用包。
+exec "$R/python/bin/python3" -I -X pycache_prefix="$HOME/Library/Caches/cn.betac.easycc/pycache" "$R/app/manager/cbox_manager.py" "$@"
 LAUNCH
 chmod +x "$R/bin/easycc-server"
 

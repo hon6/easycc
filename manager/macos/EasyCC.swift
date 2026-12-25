@@ -4,14 +4,13 @@
 import Cocoa
 import WebKit
 
-// 日志：~/Library/Application Support/easyCC/logs/app.log（页面加载、加载失败、网页里的 JS 错误）
+// 日志：~/Library/Logs/easyCC/app.log（页面加载、加载失败、网页里的 JS 错误）
 let applogQueue = DispatchQueue(label: "cn.betac.easycc.applog")
 func applog(_ s: String) {
     let line = "\(Date()) \(s)\n"
-    // 不在主线程写：数据目录在外置盘时，系统第一次会弹「访问可移除宗卷」的授权，写文件要等用户点完才返回；
-    // 在主线程等的话窗口不画也不响应，看起来像死机
+    // 在独立队列写入本机日志，启动不依赖外置存储。
     applogQueue.async {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/easyCC/logs")
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/easyCC")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let f = dir.appendingPathComponent("app.log")
         if let h = try? FileHandle(forWritingTo: f) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
@@ -40,12 +39,12 @@ final class JSLog: NSObject, WKScriptMessageHandler {
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) { applog("JS: \(m.body)") }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var server: Process?
-    var extraWindows: [NSWindow] = []
-    var titleObservers: [NSKeyValueObservation] = []
+    var extraWindows: [NSWindow: NSKeyValueObservation] = [:]
+    var desktops: [Int: NSWindow] = [:]
     let res = Bundle.main.resourceURL!
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -150,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
             }
         }
         applog("管理服务没有输出地址：\(String(data: buf, encoding: .utf8) ?? "")")
-        show("管理服务没有启动起来，日志：~/Library/Application Support/easyCC/logs/")
+        show("管理服务没有启动起来，日志：~/Library/Logs/easyCC/")
     }
 
     func show(_ msg: String) {
@@ -167,11 +166,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         """
     }
 
+    func desktopPort(_ url: URL?) -> Int? {
+        guard let u = url, u.scheme == "http", u.host == "127.0.0.1", u.path == "/easycc.html" else { return nil }
+        return u.port
+    }
+
+    func presentDesktop(_ w: NSWindow) {
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(w.frame) }) { w.center() }
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(w.contentView)
+    }
+
     // ---- 新窗口：环境后台、浏览器桌面在 App 里开新窗口；外部网站交给系统浏览器 ----
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let u = action.request.url, let host = u.host, host != "127.0.0.1" && host != "localhost" {
             NSWorkspace.shared.open(u)
+            return nil
+        }
+        let port = desktopPort(action.request.url)
+        if let port = port, let w = desktops[port], let existing = w.contentView as? WKWebView {
+            presentDesktop(w)
+            if !existing.isLoading && existing.url != action.request.url { existing.load(action.request) }
             return nil
         }
         let wv = WKWebView(frame: .zero, configuration: configuration)
@@ -183,15 +201,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         w.appearance = NSAppearance(named: .darkAqua)
         w.contentView = wv
         w.isReleasedWhenClosed = false
+        w.delegate = self
         // 窗口标题跟着网页标题走（环境浏览器显示「环境名 浏览器」）
-        titleObservers.append(wv.observe(\.title, options: [.new]) { v, _ in
+        extraWindows[w] = wv.observe(\.title, options: [.new]) { v, _ in
             if let t = v.title, !t.isEmpty { v.window?.title = t }
-        })
+        }
         w.cascadeTopLeft(from: window.frame.origin)
         w.center()
-        w.makeKeyAndOrderFront(nil)
-        extraWindows.append(w)
+        if let port = port {
+            desktops[port] = w
+            presentDesktop(w)
+        } else {
+            w.makeKeyAndOrderFront(nil)
+        }
         return wv
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let w = notification.object as? NSWindow, let observation = extraWindows.removeValue(forKey: w) else { return }
+        observation.invalidate()
+        desktops = desktops.filter { $0.value !== w }
+        w.delegate = nil
+        if let view = w.contentView as? WKWebView {
+            view.uiDelegate = nil
+            view.navigationDelegate = nil
+            view.stopLoading()
+            // Discard the page and its desktop WebSocket even when WebKit still holds the opener.
+            view.loadHTMLString("", baseURL: nil)
+            w.contentView = nil
+        }
     }
 
     func webViewDidClose(_ webView: WKWebView) {
@@ -208,6 +246,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         applog("已加载 \(webView.url?.path ?? "")（\(webView.title ?? "")）")
+        if let w = webView.window, extraWindows[w] != nil {
+            desktops = desktops.filter { $0.value !== w }
+            if let port = desktopPort(webView.url) { desktops[port] = w }
+        }
         if let t = webView.title, !t.isEmpty, webView.window != window { webView.window?.title = t }
         // 把系统窗口的实际圆角告诉页面，悬浮侧栏、抽屉按它算同心圆角（macOS 27 是 16pt；读不到就用页面默认值）
         if webView == self.webView, let f = window.contentView?.superview, f.responds(to: NSSelectorFromString("_cornerRadius")),
