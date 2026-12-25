@@ -1,8 +1,8 @@
-name: Publish easyCC 0.10.5 preview
+name: Publish easyCC 0.10.6 preview
 on:
   push:
     branches:
-      - release/0.10.5
+      - release/0.10.6
 permissions:
   contents: write
 jobs:
@@ -15,7 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download installer updates
-        working-directory: releases/0.10.5
+        working-directory: releases/0.10.6
         shell: bash
         run: |
           set -euo pipefail
@@ -36,24 +36,24 @@ jobs:
           done < patches.sha256
           sha256sum -c patches.sha256
       - name: Rebuild and verify installers against the release manifest
-        working-directory: releases/0.10.5
+        working-directory: releases/0.10.6
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release download v0.10.4 -D ../0.10.4 -p '*.dmg' -p '*.tar.gz' -p '*.zip' --clobber
-          (cd ../0.10.4 && sha256sum -c SHA256SUMS.txt)
+          gh release download v0.10.5 -D ../0.10.5 -p '*.dmg' -p '*.tar.gz' -p '*.zip' --clobber
+          (cd ../0.10.5 && sha256sum -c SHA256SUMS.txt)
           for patch in *.zst; do
             name=${patch%.zst}
-            zstd -q -d --long=29 --patch-from="../0.10.4/${name/0.10.5/0.10.4}" "$patch" -o "$name"
+            zstd -q -d --long=29 --patch-from="../0.10.5/${name/0.10.6/0.10.5}" "$patch" -o "$name"
           done
           sha256sum -c SHA256SUMS.txt
       - name: Upload verified assets
-        working-directory: releases/0.10.5
+        working-directory: releases/0.10.6
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v0.10.5 --verify-tag --prerelease \
-            --title "easyCC 0.10.5 预览版" --notes-file NOTES.md \
+          gh release create v0.10.6 --verify-tag --prerelease \
+            --title "easyCC 0.10.6 预览版" --notes-file NOTES.md \
             *.dmg *.zip *.tar.gz SHA256SUMS.txt

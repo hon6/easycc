@@ -63,58 +63,22 @@ cp "$HERE/THIRD_PARTY_NOTICES" "$P/app/"
 mkdir -p "$P/app/tools"; cp "$HERE/tools/oci-fetch.py" "$HERE/tools/oci-to-docker.py" "$HERE/tools/base-image.py" "$P/app/tools/"
 
 say "Windows 启动器"
-cat > "$P/easyCC.ps1" <<'EOF'
-# easyCC 启动器：确认 WSL2、导入 easyCC 发行版、启动服务、用 Edge 应用窗口打开
-$ErrorActionPreference = "Stop"
-$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Data = Join-Path $env:LOCALAPPDATA "easyCC"
-$Distro = "easyCC"
-New-Item -ItemType Directory -Force -Path $Data | Out-Null
-Add-Type -AssemblyName PresentationFramework
-function Say($m) { [System.Windows.MessageBox]::Show($m, "easyCC") | Out-Null }
-
-# 1) WSL2
-& wsl.exe --status *> $null
-if ($LASTEXITCODE -ne 0) {
-  Say "easyCC 需要 Windows 自带的 WSL2。`n`n请右键「以管理员身份运行」PowerShell，执行：`n  wsl --install --no-distribution`n然后重启电脑，再打开 easyCC。"
-  exit 1
-}
-# 2) 导入发行版（第一次）
-$list = (& wsl.exe -l -q) -replace "`0", ""
-if (-not ($list -match "^$Distro$")) {
-  & wsl.exe --import $Distro (Join-Path $Data "wsl") (Join-Path $Here "easycc-wsl.tar.gz") --version 2
-  if ($LASTEXITCODE -ne 0) { Say "导入 easyCC 运行环境失败，请确认 WSL2 可用（wsl --update）。"; exit 1 }
-}
-# 3) 启动服务（在 WSL 里）：Windows 路径换成 WSL 路径
-$app = (& wsl.exe -d $Distro -- wslpath -a ((Join-Path $Here "app") -replace "\\", "/")).Trim()
-$whome = (& wsl.exe -d $Distro -- wslpath -a ($env:USERPROFILE -replace "\\", "/")).Trim()
-& wsl.exe -d $Distro -u root -- /sbin/easycc-wsl-boot
-& wsl.exe -d $Distro -u root -- install -m 755 "$app/../bin/easycc-gateway" /usr/local/bin/easycc-gateway
-if ($LASTEXITCODE -ne 0) { Say "网卡组件安装失败"; exit 1 }
-$psi = New-Object System.Diagnostics.ProcessStartInfo "wsl.exe", "-d $Distro -u root -- env `"EASYCC_HOME=$whome/.easycc`" EASYCC_WSL=1 HOME=/root python3 -I `"$app/manager/cbox_manager.py`" --no-open"
-$psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-$p = [System.Diagnostics.Process]::Start($psi)
-$url = $null
-while (-not $p.HasExited -and -not $url) {
-  $line = $p.StandardOutput.ReadLine()
-  if ($line -match "(http://127\.0\.0\.1:\d+/login\?k=[A-Za-z0-9_-]+)") { $url = $Matches[1] }
-}
-if (-not $url) { Say "easyCC 服务没有启动起来。"; exit 1 }
-# 4) Edge 应用窗口（Windows 10/11 自带）
-$edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($edge) { Start-Process $edge "--app=$url --user-data-dir=`"$Data\edge`"" } else { Start-Process $url }
-$p.WaitForExit()
-EOF
+cp "$HERE/tools/easyCC.ps1" "$P/easyCC.ps1"
 cat > "$P/easyCC.cmd" <<'EOF'
 @echo off
-start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0easyCC.ps1"
+start "" powershell -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0easyCC.ps1"
 EOF
 cat > "$P/安装 easyCC.cmd" <<'EOF'
 @echo off
 chcp 65001 >nul
 set DEST=%LOCALAPPDATA%\easyCC\app
 echo 正在安装到 %DEST% ...
-robocopy "%~dp0." "%DEST%" /E /NFL /NDL /NJH /NJS >nul
+robocopy "%~dp0." "%DEST%" /E /NFL /NDL /NJH /NJS /R:2 /W:1
+if errorlevel 8 (
+  echo 安装失败，请检查磁盘空间和文件夹权限。
+  pause
+  exit /b 1
+)
 powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Programs')+'\easyCC.lnk');$s.TargetPath='%DEST%\easyCC.cmd';$s.WorkingDirectory='%DEST%';$s.WindowStyle=7;$s.Save();$d=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\easyCC.lnk');$d.TargetPath='%DEST%\easyCC.cmd';$d.WorkingDirectory='%DEST%';$d.WindowStyle=7;$d.Save()"
 echo 已安装：开始菜单和桌面都有 easyCC。
 start "" "%DEST%\easyCC.cmd"

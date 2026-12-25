@@ -325,6 +325,147 @@ def rt_exec(name, args, timeout=150):
         return 1, str(exc)
 
 
+# ---------------- 首次运行与运行时修复 ----------------
+
+def runtime_intro():
+    with _jobs_lock:
+        active = next((j["id"] for j in _jobs.values() if j["kind"] == "runtime-setup"
+                       and j["state"] in ("queued", "running")), "")
+    return {"platform": "Windows · WSL 2" if IS_WSL else "macOS" if IS_MAC else "Linux",
+            "first": not FAKE and not settings().get("runtimeReady") and not env_names(), "job": active}
+
+
+def _linux_install():
+    # 使用系统目录中的包管理器，网页不能传入命令或参数。
+    for tool, args in (("apt-get", ["install", "-y", "--no-remove", "podman"]),
+                       ("dnf", ["install", "-y", "podman"]),
+                       ("pacman", ["-S", "--needed", "--noconfirm", "podman"]),
+                       ("zypper", ["--non-interactive", "install", "podman"])):
+        if os.access("/usr/bin/" + tool, os.X_OK):
+            return ["/usr/bin/" + tool] + args
+    return []
+
+
+def runtime_plan(rt, error):
+    def plan(action, label, message, command=""):
+        return dict(action=action, label=label, message=message, command=command)
+
+    def linux_action(action, label, message, args):
+        cmd = "sudo " + " ".join([os.path.basename(args[0])] + args[1:])
+        if os.access("/usr/bin/pkexec", os.X_OK):
+            return plan(action, label, message + "请在系统弹窗中授权。", cmd)
+        return plan("check", "重新检测", message + "请在终端执行下方命令，完成后这里会自动检测。", cmd)
+
+    if FAKE:
+        return plan("check", "检查连接", "当前使用演示模式。")
+    if rt == "vm" and (error or not vm_up()):
+        return plan("vm", "启动虚拟机", "将启动 easyCC 自带的虚拟机。首次启动需要解压系统文件。")
+    if rt and not error:
+        return plan("check", "验证连接", "已检测到可用的运行时。验证连接后就可以创建环境。")
+    if IS_WSL:
+        if rt != "docker":
+            return plan("check", "重新检测", "未找到内置 Docker。请确认运行时选择了自动，并重新打开 Windows 版 easyCC。")
+        return plan("wsl", "启动 Docker", "正在使用 Windows 版自带的 WSL 2。Docker 服务尚未就绪，无需安装 Docker Desktop 或 Podman。")
+    if IS_MAC:
+        return plan("check", "重新检测", "请打开 Docker Desktop 或 OrbStack，或在设置中选择 easyCC 自带的虚拟机。")
+    if not rt:
+        if settings()["runtime"] == "docker":
+            return plan("check", "重新检测", "未找到指定的 Docker。请安装 Docker，或在设置中选择自动。")
+        args = _linux_install()
+        if args:
+            return linux_action("install", "安装 Podman", "未找到运行时。将从系统软件源安装 Podman 和所需依赖。", args)
+        return plan("check", "重新检测", "请用系统的软件包管理器安装 Podman 或 Docker，然后重新检测。")
+    if rt == "docker":
+        if "permission denied" in error.lower():
+            return plan("check", "重新检测", "当前用户没有访问 Docker 的权限。请联系系统管理员，或在设置中改用已安装的 Podman。")
+        if (not os.getenv("DOCKER_HOST") and not os.getenv("DOCKER_CONTEXT")
+                and "/var/run/docker.sock" in error and os.access("/usr/bin/systemctl", os.X_OK)
+                and os.path.isdir("/run/systemd/system")):
+            return linux_action("docker", "启动 Docker", "已安装 Docker，但本机服务未连接。", ["/usr/bin/systemctl", "start", "docker"])
+    return plan("check", "重新检测", "运行时暂时无法连接。请检查服务和当前用户权限，或在设置中切换运行时。")
+
+
+def _setup_command(job, args, timeout):
+    # 将安装器的实际输出同步给引导页与任务日志，避免等待授权时阻塞管理服务。
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as p:
+        def read_output():
+            for line in p.stdout:
+                _emit(job, line)
+
+        reader = threading.Thread(target=read_output, daemon=True)
+        reader.start()
+        try:
+            code = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise RuntimeError("等待运行时超时，请检查任务日志后重试")
+        reader.join(1)
+        return code
+
+
+def _setup_runtime(job):
+    def phase(step, text):
+        job["step"] = step
+        _emit(job, text)
+
+    def fail(text):
+        job["message"] = text
+        _emit(job, text)
+        return 1
+
+    phase(1, "正在检查运行时")
+    _state_cache["t"] = 0
+    rt = runtime()
+    _, error = running_names()
+    plan = runtime_plan(rt, error)
+    action = plan["action"]
+    if action != "check" and action != job["arg"]:
+        return fail("运行时状态已变化，请重新确认操作。")
+    phase(2, {"wsl": "正在启动内置 Docker", "vm": "正在启动虚拟机", "install": "等待系统授权并安装 Podman",
+              "docker": "等待系统授权并启动 Docker"}.get(action, "正在检查服务"))
+    if action == "wsl":
+        if _setup_command(job, ["/sbin/easycc-wsl-boot"], 20):
+            return fail("内置 Docker 启动脚本执行失败，请重新打开 easyCC。")
+    elif action == "vm":
+        if _setup_command(job, ["bash", CLI, "vm", "start"], 180):
+            return fail("虚拟机未启动。请查看下方日志，检查磁盘空间和虚拟化支持。")
+    elif action in ("install", "docker"):
+        args = _linux_install() if action == "install" else ["/usr/bin/systemctl", "start", "docker"]
+        if not args or _setup_command(job, ["/usr/bin/pkexec"] + args, 1200):
+            return fail("授权已取消或系统命令执行失败。可在终端执行下方命令后重新检测。")
+    elif error:
+        _emit(job, error)
+        return fail(plan["message"])
+
+    phase(3, "正在验证运行时连接")
+    deadline = time.monotonic() + (60 if action == "wsl" else 0)
+    while True:
+        _state_cache["t"] = 0
+        _, error = running_names()
+        if runtime() == "vm" and not vm_up():
+            error = "虚拟机暂未启动"
+        if not error:
+            save_settings({"runtimeReady": True})
+            phase(4, "运行时已就绪")
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    _emit(job, error)
+    if IS_WSL:
+        try:
+            with open("/var/log/dockerd.log", "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
+                for line in f.read().decode(errors="replace").splitlines()[-8:]:
+                    _emit(job, line)
+        except OSError:
+            pass
+        return fail("内置 Docker 未能连接。请退出 easyCC，在 PowerShell 执行 wsl --update，再重新打开。")
+    return fail("未能连接运行时。请查看日志或切换运行时后重试。")
+
+
 # ---------------- 环境 ----------------
 
 def inst_dir(name):
@@ -1428,7 +1569,7 @@ def active_job(name):
     return None
 
 
-JOB_TITLES = {"sleep": "空闲休眠", "storage-move": "更改存储位置", "storage-clean": "清理缓存", "cloud-push": "同步到云端", "image-pull": "下载环境镜像", "open-url": "打开链接", "start": "启动", "stop": "停止", "restart": "重启", "rm": "删除", "build": "构建镜像", "apply-net": "热更新网络", "project": "切换项目"}
+JOB_TITLES = {"runtime-setup": "准备运行时", "sleep": "空闲休眠", "storage-move": "更改存储位置", "storage-clean": "清理缓存", "cloud-push": "同步到云端", "image-pull": "下载环境镜像", "open-url": "打开链接", "start": "启动", "stop": "停止", "restart": "重启", "rm": "删除", "build": "构建镜像", "apply-net": "热更新网络", "project": "切换项目"}
 
 
 def start_job(kind, name="", arg=""):
@@ -1438,6 +1579,10 @@ def start_job(kind, name="", arg=""):
     with _jobs_lock:
         if updates.RELOADING:
             raise RuntimeError("正在切换版本")
+        if kind == "runtime-setup":
+            for other in _jobs.values():
+                if other["kind"] == kind and other["state"] in ("queued", "running"):
+                    return other["id"]
         _jobs[jid] = job
         # 只留最近 60 个
         for old in sorted(_jobs.values(), key=lambda j: j["createdAt"])[:-60]:
@@ -1455,11 +1600,14 @@ def _emit(job, line):
 
 
 def _run_job(job):
-    heavy = job["kind"] in ("start", "restart", "build", "project", "image-pull", "storage-move", "storage-clean") or (job["kind"] == "open-url" and ("easycc-" + job["env"]) not in running_names()[0])
+    heavy = job["kind"] in ("runtime-setup", "start", "restart", "build", "project", "image-pull", "storage-move", "storage-clean") or (job["kind"] == "open-url" and ("easycc-" + job["env"]) not in running_names()[0])
     if heavy:
         _queue_lock.acquire()
     try:
         job["state"] = "running"
+        if job["kind"] == "runtime-setup":
+            job["code"] = _setup_runtime(job)
+            return
         if job["kind"] == "cloud-push":
             job["code"] = _cloud_push(job)
             return
@@ -1518,6 +1666,8 @@ def _run_job(job):
             refresh_exit(job["env"])
     except Exception as exc:  # noqa: BLE001
         _emit(job, "出错：%s" % exc)
+        if job["kind"] == "runtime-setup":
+            job["message"] = "运行时准备失败。请查看日志后重试。"
         job["code"] = 1
     finally:
         job["state"] = "done" if job["code"] == 0 else "failed"
@@ -2297,12 +2447,12 @@ def system_info():
         image = True
     elif rt == "vm" and not vm_up():
         image = vm_image_marked()
-    elif rt:
+    elif rt and not err:
         try:
             image = subprocess.run([rt_bin(rt), "image", "inspect", "easycc:latest"], capture_output=True, timeout=10).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             pass
-    return {"runtime": "演示模式" if FAKE else rt, "runtimeSetting": settings().get("runtime", "auto"), "runtimeError": err, "image": image,
+    return {"setup": runtime_plan(rt, err), "runtime": "演示模式" if FAKE else rt, "runtimeSetting": settings().get("runtime", "auto"), "runtimeError": err, "image": image,
             "arch": settings().get("arch", "amd64"), "host": platform.platform(), "machine": platform.machine(), "dataDir": BASE,
             "available": [r for r in ("container", "docker", "podman") if shutil.which(r) or FAKE] + (["vm"] if app_vm() else []), "fake": FAKE,
             "port": settings().get("port"), "imageURL": settings().get("imageURL", ""), "imageSHA256": settings().get("imageSHA256", ""),
@@ -3061,6 +3211,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, cloud_call(cloud().plans))
         if u.path == "/api/updates":
             return self.send(200, updates.status())
+        if u.path == "/api/runtime":
+            return self.send(200, runtime_intro())
         if u.path == "/api/system":
             return self.send(200, system_info())
         m = re.match(r"^/api/envs/([A-Za-z0-9_-]+)/kiteline$", u.path)
@@ -3265,9 +3417,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "job": start_job("storage-move", "", b.get("target", ""))})
         if path == "/api/storage/clean":
             return self.send(200, {"ok": True, "job": start_job("storage-clean")})
+        if path == "/api/runtime/setup":
+            action = b.get("action") if isinstance(b, dict) else None
+            if action not in ("check", "vm", "wsl", "install", "docker"):
+                return self.send(400, {"ok": False, "message": "无效操作"})
+            return self.send(200, {"ok": True, "job": start_job("runtime-setup", arg=action)})
         if path == "/api/settings":
             up = {}
             if b.get("runtime") in ("auto", "docker", "podman", "container", "vm"):
+                if runtime_intro()["job"]:
+                    return self.send(200, {"ok": False, "message": "请等待运行时准备完成"})
                 up["runtime"] = b["runtime"]
             if b.get("arch") in ("amd64", "arm64"):
                 up["arch"] = b["arch"]

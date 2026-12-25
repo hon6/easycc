@@ -1,0 +1,4 @@
+18ec762d00465948cff4bad2198248df500f853ec251f0d742bd192e6f066cc2  easyCC-0.10.6-mac-arm64.dmg
+6af8c1ed7fce8c0fa46d8f1e1fae4447173dc3a49aff02cc8800590e6a4c987d  easyCC-0.10.6-mac-intel.dmg
+b1428a41ea3c43614b7ebadaab4b811ce89e324d0fbe18a0d1c376b8f193ffb7  easycc-windows-x64-0.10.6.zip
+8e5eea9ae267882970e7a94baa0ed2fe8af7c7c953bab72575a33ec09949874f  easycc-linux-x86_64-0.10.6.tar.gz

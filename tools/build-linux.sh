@@ -98,10 +98,7 @@ echo "已安装到 $DEST"
 echo "从应用菜单打开 easyCC，或运行：$DEST/bin/easycc-app"
 if ! command -v docker >/dev/null && ! command -v podman >/dev/null; then
   echo
-  echo "还需要一个容器运行时（二选一）："
-  echo "  Ubuntu / Debian：sudo apt install podman      （或 Docker：https://docs.docker.com/engine/install/）"
-  echo "  Fedora：sudo dnf install podman"
-  echo "  Arch：sudo pacman -S podman"
+  echo "首次打开 easyCC 时，请按运行时引导安装 Podman 或连接 Docker。"
 fi
 INST
 chmod +x "$D/install.sh"

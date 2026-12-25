@@ -606,6 +606,35 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
 #pxFeedback{font-size:var(--body-size);line-height:20px;min-height:20px;overflow-wrap:anywhere;margin-top:var(--sp-1)}
 #pxUDP:disabled{opacity:.45;cursor:not-allowed}
 @media(max-width:540px){.px-connection{grid-template-columns:1fr 1fr}.px-connection .f:nth-child(2){grid-column:1/-1;grid-row:2}}
+#mRuntime{width:540px;font-size:var(--body-size)}
+#mRuntime .dbody{padding:var(--sp-3)}
+#rtPlatform,#rtTime{font-size:var(--small-size);font-variant-numeric:tabular-nums;color:var(--mute)}
+#rtTitle{font-size:19px;line-height:1.5;font-weight:600;margin:0 0 6px}
+#rtHint{color:var(--mute);line-height:1.7;min-height:44px}
+#rtRail{display:flex;gap:8px;margin:20px 0 12px;list-style:none;padding:0}
+#rtRail li{flex:1;color:var(--mute);display:grid;gap:10px;min-width:0}
+#rtRail span{display:flex;align-items:center;gap:6px}
+#rtRail i{font:12px/20px var(--mono);text-align:center;width:20px;border-radius:50%;background:var(--hover);flex:none}
+#rtRail b{display:block;height:4px;overflow:hidden;border-radius:6px;background:var(--line)}
+#rtRail .current,#rtRail .past{color:var(--fg)}
+#rtRail .current i{background:var(--lit);color:var(--ink)}
+#rtRail .past i{color:var(--green);background:rgba(74,222,128,.1)}
+#rtRail .past b{background:var(--cyan)}
+#rtRail .failed i,#rtRail .failed b{background:var(--red);color:var(--ink)}
+#rtRail .working b:after{content:"";display:block;width:50%;height:100%;background:var(--cyan);animation:rtSlide 1.3s ease-in-out infinite alternate}
+@keyframes rtSlide{to{transform:translateX(100%)}}
+@media(prefers-reduced-motion:reduce){#rtRail .working b:after{animation:none}}
+#rtCmdBox,#rtStatus{padding:10px 12px;border-radius:var(--r-md);border:1px solid var(--line);background:rgba(0,0,0,.12)}
+#rtStatus{display:flex;gap:8px;align-items:center}
+#rtLine{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#rtTime{margin-left:auto;white-space:nowrap}
+#rtCmdBox{margin-top:10px;overflow-wrap:anywhere;align-items:center;gap:8px}
+#rtCmdBox:not([hidden]){display:flex}
+#rtDetails{margin-top:12px;color:var(--mute);font-size:var(--small-size)}
+#rtDetails summary{cursor:pointer}
+#rtLog{margin:8px 0 0;height:auto;max-height:124px;overflow-wrap:anywhere;user-select:text}
+#rtNext{min-width:116px}
+@media(max-width:500px){#mRuntime .dbody{padding:14px}#rtRail span{font-size:12px;gap:4px}#mRuntime .df{flex-wrap:wrap}}
 </style>
 <script src="/qrcode.js"></script>
 <script>if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.cboxlog)document.documentElement.classList.add('native')</script>
@@ -712,6 +741,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
         <div class="card"><h3>容器运行时</h3>
           <div class="f"><label>使用哪个运行时</label><select class="in" id="sRt"><option value="auto">自动（Mac 使用 easyCC 虚拟机）</option><option value="vm">easyCC 虚拟机（macOS 12 起）</option><option value="docker">Docker / OrbStack</option><option value="podman">Podman</option></select></div>
           <div class="kv"><div>当前</div><div id="sRtNow">—</div><div>状态</div><div id="sRtState">—</div></div>
+          <button class="btn" style="margin-top:12px" onclick="showRuntime()">运行时引导</button>
         </div>
         <div class="card"><h3>资源</h3>
           <div class="row" style="justify-content:space-between"><span>按负载自动加减 CPU / 内存<br><span class="help">忙的时候最多加到设置值的 2 倍，闲下来收回（Docker / Podman / easyCC 虚拟机）</span></span><label class="switch"><input type="checkbox" id="sElastic"><i></i></label></div>
@@ -817,6 +847,20 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
   </div>
   <div class="df"><label class="row" id="startNowL" style="font-size:12.5px;color:var(--mute)"><input type="checkbox" class="cb" id="eStart" checked>创建后立即启动</label>
     <span class="spacer"></span><button class="btn" onclick="closeAll()">取消</button><button class="btn pri" id="bSave" onclick="saveEnv()">创建</button></div>
+</div>
+
+<div class="modal" id="mRuntime" role="dialog" aria-modal="true" aria-labelledby="rtTitle" aria-describedby="rtHint">
+  <div class="dh"><h2>easyCC · 运行时引导</h2><span class="spacer"></span><span id="rtPlatform"></span></div>
+  <div class="dbody">
+    <h3 id="rtTitle"></h3><div id="rtHint"></div>
+    <ol id="rtRail" aria-label="准备进度"></ol>
+    <div id="rtStatus"><span id="rtLine" role="status"></span><span id="rtTime"></span></div>
+    <div id="rtCmdBox" hidden><code id="rtCmd"></code><span class="spacer"></span><button class="btn sm" id="rtCopy">复制命令</button></div>
+    <details id="rtDetails" hidden><summary>查看详细日志</summary><pre class="log" id="rtLog"></pre></details>
+  </div>
+  <div class="df"><button class="btn" id="rtSettings" onclick="closeAll();go('settings')">运行时设置</button>
+    <span class="spacer"></span><button class="btn" id="rtLater" onclick="closeAll()">稍后设置</button>
+    <button class="btn pri" id="rtNext">继续</button></div>
 </div>
 
 <!-- ===== 弹窗：添加代理 ===== -->
@@ -1013,21 +1057,101 @@ function go(p){document.querySelectorAll("#nav button").forEach(b=>b.classList.t
   try{localStorage.setItem("cbox-mgr-page",p)}catch(e){}}
 document.querySelectorAll("#nav button").forEach(b=>b.onclick=()=>go(b.dataset.p));
 
+/* 首次准备与运行时修复。关闭弹窗只隐藏进度，任务仍由管理服务跟踪。 */
+let rtIntro={},rtJob=null,rtPending=false,rtError=false,rtPlan=null;
+function paintRuntime(){
+  const j=rtJob,plan=rtPlan,done=j?.state==="done",failed=j?.state==="failed";
+  const waiting=j?.state==="queued",busy=rtPending||waiting||j?.state==="running";
+  const step=done?4:j?.step||(j||!plan?1:2);
+  const name=({vm:"easyCC 虚拟机",docker:"Docker",podman:"Podman"})[SYS.runtime]||SYS.runtime;
+  const action=j?.arg||plan?.action;
+  const stage=({install:"安装服务",vm:"启动虚拟机",docker:"启动服务",wsl:"启动服务",check:plan?.command?"手动设置":"检查服务"})[action]||"准备服务";
+  $("rtPlatform").textContent=[rtIntro.platform,name].filter(Boolean).join("  /  ");
+  $("rtTitle").textContent=done?"运行时已就绪":failed?"运行时尚未就绪":busy?"正在准备运行时":rtIntro.first?"欢迎使用 easyCC":"检查运行时";
+  $("rtHint").textContent=done?(ENVS.length?"可以返回环境管理，启动已有环境。":"现在可以创建第一个环境。"+(SYS.image?"":"首次启动环境时还会准备系统镜像，可在「任务」查看进度。")):
+    failed?j.message||"准备过程中出现错误。请查看日志后重试。":
+    waiting?"正在等待前一个任务完成。":busy?(step===3?"正在确认服务能响应请求，验证通过后即可创建环境。":step===2?((action==="install"||action==="docker"?"请留意系统授权提示。":"")+"可以转到后台，稍后从「任务」查看进度。"):"正在检测本机运行时和连接状态。"):
+    plan?.message||"正在检测本机运行时。";
+  $("rtRail").innerHTML=["检测系统",stage,"验证连接"].map((label,i)=>{
+    const n=i+1,past=n<step,here=n===step;
+    return '<li class="'+(past?"past":here?"current "+(failed?"failed":busy?"working":""):"")+'"'+(here?' aria-current="step"':'')+'><span><i>'+(past?"✓":here&&failed?"!":n)+'</i>'+label+'</span><b></b></li>';
+  }).join("");
+  const lines=j?.lines||[],log=j?lines.join("\n"):SYS.runtimeError||"";
+  $("rtLine").textContent=done?"连接验证通过":failed?"准备失败，可重试":waiting?"排队中":busy?lines[lines.length-1]||"正在检测…":(SYS.runtimeError?"等待操作":action==="vm"?"虚拟机待启动":"检测通过");
+  $("rtLine").className=done?"c-ok":failed?"c-bad":"";
+  $("rtTime").textContent=j?.createdAt?"耗时 "+Math.max(0,Math.floor((j.endedAt||Date.now()/1000)-j.createdAt))+" 秒":"步骤 "+Math.min(step,3)+" / 3";
+  $("rtCmdBox").hidden=busy||done||!plan?.command;$("rtCmd").textContent=plan?.command||"";
+  $("rtDetails").hidden=!log;
+  if($("rtLog").textContent!==log){
+    const el=$("rtLog"),bottom=el.scrollHeight-el.scrollTop-el.clientHeight<20;
+    el.textContent=log;if(bottom)el.scrollTop=el.scrollHeight;
+  }
+  $("rtSettings").style.display=busy||done?"none":"";
+  $("rtLater").textContent=busy&&j?"后台运行":done?"关闭":"稍后设置";
+  $("rtNext").disabled=!!busy;
+  $("rtNext").textContent=done?(ENVS.length?"返回环境管理":"新建第一个环境"):busy?"准备中…":failed?"重试":plan?.label||"重新检测";
+}
+async function showRuntime(){
+  openModal("mRuntime");
+  if(rtPending||rtJob?.state==="running"||rtJob?.state==="queued"){paintRuntime();return}
+  rtJob=null;rtPlan=null;rtPending=true;$("rtDetails").open=false;paintRuntime();
+  try{
+    rtIntro=await api("/api/runtime");
+    if(rtIntro.job){followRuntime(rtIntro.job);return}
+    rtPlan=(await loadSystem()).setup;
+  }catch(e){rtJob={state:"failed",message:"无法获取运行时状态，请检查管理服务后重试。"}}
+  finally{rtPending=false;paintRuntime()}
+}
+async function followRuntime(id){
+  rtJob={id,state:"queued"};rtPending=false;pollFast();paintRuntime();loadEnvs().catch(()=>{});loadJobs().catch(()=>{});
+  try{
+    for(;;){
+      const j=await api("/api/jobs/"+id);
+      if(j.error)throw Error(j.error);
+      rtJob=j;paintRuntime();
+      if(j.state==="done"||j.state==="failed")break;
+      await new Promise(resolve=>setTimeout(resolve,700));
+    }
+  }catch(e){rtJob={state:"failed",message:"进度连接中断。请重新检测，后台任务可能仍在运行。"};paintRuntime();return}
+  if(rtJob.state==="done"){rtIntro.first=false;rtError=false}
+  if(!$("mRuntime").classList.contains("on"))toast(rtJob.state==="done"?"运行时已就绪":"运行时准备失败，请查看任务日志");
+  loadSystem().catch(()=>{});loadEnvs().catch(()=>{});loadJobs().catch(()=>{});
+}
+$("rtNext").onclick=async()=>{
+  if(rtJob?.state==="done"){closeAll();go("envs");if(!ENVS.length)openEditor();return}
+  if(!rtPlan){showRuntime();return}
+  rtPending=true;rtJob=null;paintRuntime();
+  try{
+    const r=await api("/api/runtime/setup",{action:rtPlan.action});
+    if(!r.ok)throw Error(r.message);
+    followRuntime(r.job);
+  }catch(e){rtPending=false;rtPlan=null;rtJob={state:"failed",message:"无法启动任务，请重新检测。"};paintRuntime()}
+};
+$("rtCopy").onclick=async()=>{
+  try{await navigator.clipboard.writeText($("rtCmd").textContent);toast("命令已复制")}
+  catch(e){const range=document.createRange();range.selectNodeContents($("rtCmd"));getSelection().removeAllRanges();getSelection().addRange(range);toast("已选中命令，请手动复制")}
+};
+
 /* ---------- 环境列表 ---------- */
 async function loadEnvs(){
   const r=await api("/api/envs");ENVS=r.envs;GROUPS=r.groups;
   $("cEnv").textContent=ENVS.length;
-  $("rtName").textContent=r.runtime||"未找到";$("rtState").innerHTML=r.runtimeError?`<span class="c-bad">${esc(r.runtimeError)}</span>`:'<span class="c-ok">● 正常</span>';
+  rtError=!!r.runtimeError;
+  // 用户在终端完成安装后，只有引导仍打开时才自动做只读验证。
+  if(!rtError&&r.runtime&&SYS.runtimeError&&rtPlan?.action==="check"&&rtPlan.command
+      &&!rtPending&&!rtJob&&$("mRuntime").classList.contains("on"))$("rtNext").click();
+  const preparing=rtJob?.state==="running"||rtJob?.state==="queued";
+  $("rtName").textContent=r.runtime||"未找到";
+  $("rtState").innerHTML=preparing?'<span class="spin"></span> 准备中':rtError?'<span class="c-warn">需要设置</span>':'<span class="c-ok">● 正常</span>';
   const run=ENVS.filter(e=>e.status==="running").length;$("envSub").textContent=ENVS.length?`共 ${ENVS.length} 个，运行中 ${run} 个`:"";
   $("groupList").innerHTML=GROUPS.map(g=>`<option value="${esc(g)}">`).join("");
   $("groups").innerHTML=GROUPS.length?[`<button class="chip${grp?"":" on"}" data-g="">全部</button>`].concat(GROUPS.map(g=>`<button class="chip${grp===g?" on":""}" data-g="${esc(g)}">${esc(g)}</button>`)).join(""):"";
   USAGE=r.usage||null;renderEnvs();renderUsage();
   const banner=[];
-  if(r.runtimeError){const lx=/Linux/i.test(SYS.host||navigator.platform);
-    banner.push(lx?`<div class="banner err">⚠ ${esc(r.runtimeError)}。在终端装一个（任选其一），装好后回到这里会自动识别：
-      <span class="mono" style="margin-left:6px">sudo apt install podman</span><button class="btn sm" onclick="navigator.clipboard&&navigator.clipboard.writeText('sudo apt install podman');toast('已复制')">复制</button>
-      <span class="help">Fedora：sudo dnf install podman · Arch：sudo pacman -S podman · 或安装 Docker</span></div>`
-      :`<div class="banner err">⚠ ${esc(r.runtimeError)}。重新打开 easyCC 试试；还不行请重装 easyCC.app（自带运行时）。</div>`)}
+  if(preparing||rtError||rtIntro.first){
+    const message=preparing?"正在准备运行时":rtError?(r.runtime?"运行时暂未连接":"需要安装运行时"):"首次使用，请先检查运行时";
+    banner.push(`<div class="banner">${message}<span class="spacer"></span><button class="btn sm pri" onclick="showRuntime()">${preparing?"查看进度":"运行时引导"}</button></div>`);
+  }
   else if(SYS.image===false)banner.push(SYS.imageURL?`<div class="banner">还没有环境镜像，先下载一次（之后所有环境共用）。<span class="spacer"></span><button class="btn sm pri" onclick="pullImage()">下载环境镜像</button></div>`
     :`<div class="banner">还没有环境镜像，第一次启动环境时会自动在本机构建（15–30 分钟）。<span class="spacer"></span><button class="btn sm" onclick="buildImage()">现在构建</button></div>`);
   $("envBanner").innerHTML=banner.join("");
@@ -1222,6 +1346,7 @@ function setKind(k){eKind=k;
   $("tabProj").textContent=k!=="dev"?"文件夹（可选）":"项目目录";
   $("eDir").placeholder=k!=="dev"?"可选：留空就用独立文件夹（下载的文件在这里）":"~/code/my-app";$("rootF").style.display=(k!=="dev"||editing)?"none":""}
 async function openEditor(env){
+  if(!env&&(rtError||rtJob?.state==="running"||rtJob?.state==="queued"))return showRuntime();
   editing=env?env.name:null;await loadProxies(true);
   $("dTitle").textContent=env?"编辑环境 · "+env.name:"新建环境";$("bSave").textContent=env?"保存":"创建";
   $("eName").value=env?env.name:"";$("eName").disabled=!!env;$("eGroup").value=env?env.group:(grp||"");$("eNote").value=env?env.note:"";
@@ -1667,7 +1792,11 @@ $("hotRollback").onclick=e=>hotAction("rollback",e.currentTarget);
 async function loadSystem(){
   SYS=await api("/api/system");
   $("hotAuto").checked=!!SYS.checkHotfix;
-  $("sRt").value=SYS.runtimeSetting;$("sRtNow").textContent=SYS.runtime||"未找到";$("sRtState").innerHTML=SYS.runtimeError?`<span class="c-bad">${esc(SYS.runtimeError)}</span>`:'<span class="c-ok">正常</span>';
+  const mac=SYS.host.startsWith("macOS")||SYS.host.startsWith("Darwin");
+  $("sRt").querySelector('[value="auto"]').textContent=mac?"自动（Mac 使用 easyCC 虚拟机）":"自动";
+  $("sRt").querySelector('[value="vm"]').disabled=!mac;
+  $("sRt").querySelector('[value="docker"]').textContent=mac?"Docker / OrbStack":"Docker";
+  $("sRt").value=SYS.runtimeSetting;$("sRtNow").textContent=SYS.runtime||"未找到";$("sRtState").innerHTML=SYS.runtimeError?'<span class="c-warn">需要设置</span>':'<span class="c-ok">正常</span>';
   document.querySelectorAll("#sArch button").forEach(b=>b.classList.toggle("on",b.dataset.v===SYS.arch));
   $("sImg").innerHTML=SYS.image?'<span class="c-ok">已构建 easycc:latest</span>':'<span class="c-warn">还没有构建</span>';
   $("sData").textContent=SYS.dataDir;$("sHost").textContent=SYS.host;$("sImgUrl").value=SYS.imageURL||"";$("sImgSha").value=SYS.imageSHA256||"";$("sElastic").checked=SYS.elastic!==false;$("sSleep").value=String(SYS.autoSleep??30);$("sTele").checked=SYS.telemetry!==false;
@@ -1677,7 +1806,7 @@ async function loadSystem(){
 $("sElastic").onchange=async()=>{await api("/api/settings",{elastic:$("sElastic").checked});toast("已保存")};
 $("sTele").onchange=async()=>{await api("/api/settings",{telemetry:$("sTele").checked});toast("已保存")};
 $("sSleep").onchange=async()=>{await api("/api/settings",{autoSleep:+$("sSleep").value});toast("已保存")};
-$("sRt").onchange=async()=>{await api("/api/settings",{runtime:$("sRt").value});toast("已保存");loadSystem();loadEnvs()};
+$("sRt").onchange=async()=>{const r=await api("/api/settings",{runtime:$("sRt").value});toast(r.message);loadSystem();loadEnvs()};
 document.querySelectorAll("#sArch button").forEach(b=>b.onclick=async()=>{await api("/api/settings",{arch:b.dataset.v});toast("已保存，重新构建镜像后生效");loadSystem()});
 async function saveImgSrc(){const r=await api("/api/settings",{imageURL:$("sImgUrl").value.trim(),imageSHA256:$("sImgSha").value.trim()});toast(r.message||"已保存");loadSystem()}
 async function pullImage(){const r=await api("/api/image/pull",{});if(!r.ok){toast(r.message);go("settings");return}toast("开始下载环境镜像");showLog(r.job);pollFast()}
@@ -1737,7 +1866,12 @@ async function tick(){
   try{const envs=await loadEnvs();const act=await loadJobs();if(act||envs.some(e=>e.status==="busy"))pollFast();}catch(e){}
   setTimeout(tick,Date.now()<fastUntil?1500:6000);
 }
-(async()=>{await loadSystem().catch(()=>{});await loadProxies(true).catch(()=>{});
+(async()=>{
+  rtIntro=await api("/api/runtime").catch(()=>({}));
+  if((rtIntro.first||rtIntro.job)&&location.pathname!=="/open"&&!location.hash){
+    go("envs");await showRuntime();
+  }else await loadSystem().catch(()=>{});
+  await loadProxies(true).catch(()=>{});
   if(SYS.checkHotfix)setTimeout(()=>hotAction("check",$("hotCheck"),true),1200);
   if(location.pathname==="/open"){const u=new URLSearchParams(location.search).get("url")||"";history.replaceState(null,"","/");
     go("envs");await loadEnvs();tick();openUrlModal(u);return}
