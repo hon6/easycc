@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -311,6 +312,38 @@ def vm_up():
     return os.path.exists(os.path.join(VM_DIR, "docker.sock")) and os.path.exists(os.path.join(VM_DIR, "vm.pid"))
 
 
+def _mac_forwarder_python():
+    """The original Mac CLI runs cbox_portfwd.py in a fresh isolated interpreter.
+    Preload the verified relay module there too, without modifying the app bundle.
+    All other CLI invocations use the original interpreter unchanged.
+    """
+    bootstrap = """import runpy, sys
+from pathlib import Path
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import cbox_updates as updates
+meta, _ = updates.validate_saved(updates.state()['active'])
+bundle = str(updates.package(meta))
+sys.path.insert(0, bundle)
+import cbox_clash
+if not cbox_clash.__file__.startswith(bundle + '/'):
+    sys.exit('Invalid relay module')
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    exe = shlex.quote(sys.executable)
+    forwarder = shlex.quote(os.path.join(HERE, "cbox_portfwd.py"))
+    script = f"""#!/bin/sh
+if [ "$1" = -I ] && [ "$2" = -B ] && [ "$3" -ef {forwarder} ]; then
+    shift 2
+    exec {exe} -I -B -c {shlex.quote(bootstrap)} "$@"
+fi
+exec {exe} "$@"
+"""
+    launcher = updates.STORE / ("forwarder-" + hashlib.sha256(script.encode()).hexdigest()[:16])
+    cbox_clash._atomic_text(launcher, script, executable=True)
+    return str(launcher)
+
+
 def cli_env():
     env = dict(os.environ)
     rt = runtime()
@@ -320,6 +353,8 @@ def cli_env():
     env["EASYCC_HOME"] = BASE
     if IS_WSL and updates.ACTIVE:
         cbox_clash.forwarder_env(env)
+    elif IS_MAC and updates.ACTIVE and not FAKE:
+        env["EASYCC_PYTHON"] = _mac_forwarder_python()
     return env
 
 

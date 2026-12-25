@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sys
 import socket
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ from cbox_import import LIMIT, SafeConfig, VERGE_DIR, clash_dirs, yaml
 
 PREFIX = "clash:"
 SUFFIX = ".node.easycc.invalid"
-TYPES = {"vless", "vmess", "trojan", "ss", "ssr", "hysteria", "hysteria2", "tuic", "socks5", "http", "anytls"}
+TYPES = {"vless", "vmess", "trojan", "ss", "ssr", "hysteria", "hysteria2", "tuic", "socks5", "http", "anytls", "mieru"}
 MISSING = "所选 Clash 节点已变更或不可用，请重新选择并测试"
 
 
@@ -664,7 +665,17 @@ def _read_nodes():
             return {}, ("未找到 Windows Clash Verge 配置，请在当前用户下启用订阅并刷新。" if windows else "未找到本机 Clash 配置")
         data = _load(path)
         result = {}
-        for p in data.get("proxies") or []:
+        candidates = list(data.get("proxies") or [])
+        # Read self-contained inline providers only. Never follow a path or
+        # fetch a URL, or bypass provider-specific filters / overrides.
+        providers = data.get("proxy-providers")
+        if isinstance(providers, dict):
+            for provider in providers.values():
+                if (isinstance(provider, dict) and provider.get("type") == "inline"
+                        and not set(provider).difference({"type", "payload", "health-check"})
+                        and isinstance(provider.get("payload"), list)):
+                    candidates.extend(provider["payload"])
+        for p in candidates:
             if not isinstance(p, dict) or not isinstance(p.get("type"), str) or p["type"] not in TYPES or not p.get("server") or not p.get("port"):
                 continue
             if not isinstance(p.get("name"), str) or not p["name"].strip():
@@ -731,6 +742,15 @@ def config(node, port, user, password, *, node_doh=None):
         if dns or node_doh is not None:
             # Explicitly override a previously saved choice during a draft test.
             result["dns"] = dns or {"enable": False}
+    elif sys.platform == "darwin":
+        try:
+            ipaddress.ip_address(node.get("server"))
+        except ValueError:
+            path = config_path()
+            if path and node.get("server"):
+                dns = _node_dns(node["server"], directory=path.parent)
+                if dns:
+                    result["dns"] = dns
     return result
 
 

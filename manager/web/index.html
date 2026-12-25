@@ -891,11 +891,13 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
     <div class="f" style="margin-top:14px"><div class="row"><label for="pxRelay">链式代理 · 上游中转</label><span class="spacer"></span><button type="button" class="btn sm" id="pxFind" style="display:none" title="先检查所选节点，再尝试其他节点，最多 5 个。仅通过中转验证 HTTPS，不发送落地账号或密码。">查找可用中转</button><button type="button" class="btn sm" id="pxRefresh">刷新节点</button></div><select class="in" id="pxRelay"></select>
     <p class="help" id="pxRelayHint"></p>
     <div class="c-warn" id="pxExpired" hidden></div>
-    <div id="pxWinBox" hidden>
+    <div id="pxRelayTools" hidden>
       <div class="row"><span id="pxEngine" class="help"></span><span class="spacer"></span>
         <button class="btn sm" type="button" id="pxSingle" title="只测试所选节点，不连接落地代理，也不更换节点">单测中转</button>
-        <button class="btn sm" type="button" id="pxNative">启用 Windows 原生中转</button>
+        <button class="btn sm" type="button" id="pxNative" style="display:none">启用 Windows 原生中转</button>
       </div>
+    </div>
+    <div id="pxWinBox" hidden>
       <div id="pxDnsBox" hidden>
         <label class="row"><input type="checkbox" class="cb" id="pxDoh">改用阿里加密 DNS（覆盖订阅规则）</label>
         <div class="help"><span id="pxDnsAuto">默认优先使用 Clash 订阅的节点 DNS 规则。</span> 保存后，共用该节点的环境下次启动时生效。</div>
@@ -1709,6 +1711,8 @@ function editProxy(p){
     const id=select.value;
     winBox.hidden=!windows||!independent(id);
     const node=nodes.find(n=>n.id===id);
+    $("pxRelayTools").hidden=winBox.hidden&&(!node||needsCore);
+    native.style.display=windows?"":"none";
     single.style.display=node&&!needsCore?"":"none";
     dnsBox.hidden=!node||needsCore||typeof node.nodeDoh!=="boolean";
     doh.checked=!!chosenDns(node).nodeDoh;
@@ -1765,7 +1769,7 @@ function editProxy(p){
       const r=await api("/api/proxies/clash-nodes");
       if(session!==pxSession)return;
       windows=!!r.windows;nativeOn=!!r.native;nativeReady=!!r.nativeReady;
-      $("pxEngine").textContent=nativeOn?"中转内核 · Windows 原生":"中转内核 · WSL";
+      $("pxEngine").textContent=windows?(nativeOn?"中转内核 · Windows 原生":"中转内核 · WSL"):"本机独立中转";
       native.textContent=nativeOn?"切回 WSL":"启用 Windows 原生中转";
       needsCore=!!r.needsCore;$("pxInstallBox").hidden=!needsCore;
       nodes=r.nodes||[];nodeError=r.message||"";selected=new Set(r.selected||[]);
