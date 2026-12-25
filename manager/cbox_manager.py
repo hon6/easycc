@@ -621,7 +621,7 @@ def env_info(name, running=None):
         "relayId": prof.get("relayId", ""),
         "relay": re.sub(r"(//[^:/@]*:)[^@]*@", r"\1***@", conf.get("RELAY_URL", "")),
         "cloud": {"name": prof.get("cloudName", ""), "version": prof.get("cloudVersion", 0), "syncedAt": prof.get("cloudSyncedAt", 0)},
-        "lan": lan_read(name),
+        "lan": lan_read(name), "phoneActive": bool(name in _phones and _phones[name].port),
         "forwardLocalhost": conf.get("FORWARD_LOCALHOST", "0") == "1",
         "udp": conf.get("SOCKS_UDP") == "1", "hostAccess": False, "hostSsh": False,
         "forwards": [p for p in forwarded_ports(name, running) if p.get("host")] if running else [],
@@ -949,6 +949,7 @@ def lan_save(name, policy):
     if value == lan_read(name):
         return
     write_json(os.path.join(inst_dir(name), "lan.json"), value)
+    _stop_phone(name)
     _stop_lan(name)
 
 
@@ -1991,7 +1992,7 @@ def _sleep_tick(rt, envs, stats):
         if n not in envs:
             _idle.pop(n, None)
     for n in envs:
-        if active_job(n) or read_json(os.path.join(inst_dir(n), "profile.json"), {}).get("keepAwake"):
+        if active_job(n) or (n in _phones and _phones[n].port) or read_json(os.path.join(inst_dir(n), "profile.json"), {}).get("keepAwake"):
             _idle.pop(n, None)
             continue
         s = stats.get("easycc-" + n)
@@ -2729,6 +2730,7 @@ def _run_job(job):
                 return
             job["state"] = "running"
         if not FAKE and job["kind"] in ("stop", "sleep", "restart", "rm"):
+            _stop_phone(job["env"])
             _stop_lan(job["env"])
         if job["kind"] == "runtime-setup":
             job["code"] = _setup_runtime(job)
@@ -4423,6 +4425,234 @@ def lan_devices():
                                     for ip in sorted(found, key=ipaddress.IPv4Address)]}
 
 
+# Session-only phone access. The public-facing socket belongs to the manager.
+# The isolated Mihomo listener only accepts encrypted SS streams over loopback.
+_phones = {}
+_phone_lock = threading.Lock()
+_PHONE_CIPHER = "aes-128-gcm"
+
+
+def _phone_ips():
+    return [r for r in lan_ips() if _lan_ip(r["ip"]) and not r["iface"].startswith("bridge")]
+
+
+def _phone_route(name):
+    conf = read_env(os.path.join(inst_dir(name), "conf/config.env"))
+    path = os.path.join(inst_dir(name), "lan.json")
+    # A damaged allowlist must not silently turn into unrestricted LAN access.
+    policy = lan_policy(read_json(path, None) if os.path.exists(path) else {})
+    return conf.get("PROXY_URL", ""), conf.get("RELAY_URL", ""), tuple(policy["ips"])
+
+
+def _phone_hop(url, name):
+    u = urlsplit(url)
+    if (u.scheme not in ("http", "socks5", "socks5h") or not u.hostname or not u.port
+            or u.path or u.query or u.fragment or u.hostname.endswith(cbox_clash.SUFFIX)):
+        raise ValueError("无效代理")
+    px = parse_proxy(url)
+    hop = dict(name=name, type=px["type"], server=px["host"], port=px["port"])
+    if px["user"]:
+        hop.update(username=px["user"], password=px["pass"])
+    return hop
+
+
+def _phone_config(route, port, secret):
+    exit_url, relay_url, _ = route
+    landing = _phone_hop(exit_url, "ECC_EXIT")
+    hops = []
+    dns = {}
+    if relay_url:
+        host = urlsplit(relay_url).hostname or ""
+        if host.endswith(cbox_clash.SUFFIX):
+            node = cbox_clash.nodes().get(cbox_clash.PREFIX + host[:-len(cbox_clash.SUFFIX)])
+            if not node:
+                raise ValueError(cbox_clash.MISSING)
+            dns = cbox_clash.config(node, 1, "", "").get("dns", {})
+            first = dict(node, name="ECC_RELAY")
+        else:
+            first = _phone_hop(relay_url, "ECC_RELAY")
+        hops.append(first)
+        landing["dialer-proxy"] = first["name"]
+    hops.append(landing)
+    cfg = {"mode": "rule", "log-level": "silent", "allow-lan": False, "ipv6": False,
+           "listeners": [{"name": "phone", "type": "shadowsocks", "listen": "127.0.0.1",
+                          "port": port, "cipher": _PHONE_CIPHER, "password": secret, "udp": False}],
+           "proxies": hops, "rules": ["NETWORK,UDP,REJECT", "MATCH,ECC_EXIT"]}
+    if dns:
+        cfg["dns"] = dns
+    return cfg
+
+
+def _phone_gate(name):
+    if (active_job(name) or {}).get("kind") in ("stop", "sleep", "restart", "rm"):
+        return False
+    gate = env_admin(name, "/api/gate", timeout=2)
+    return gate.get("open") is True and not gate.get("paused")
+
+
+class PhoneShare:
+    def __init__(self, name, ip, route):
+        self.name, self.ip, self.route = name, ip, route
+        self.secret = secrets.token_urlsafe(24)
+        self.clients = set()
+        self.stop = threading.Event()
+        self.ready = threading.Event()
+        self.port = 0
+        self.message = "正在检查环境网络"
+
+    def status(self):
+        active = bool(self.port and not self.stop.is_set())
+        uri = ""
+        if active:
+            auth = base64.urlsafe_b64encode((_PHONE_CIPHER + ":" + self.secret).encode()).decode().rstrip("=")
+            uri = "ss://%s@%s:%d#%s" % (auth, self.ip, self.port, quote("easyCC-" + self.name))
+        return {"active": active, "ip": self.ip, "port": self.port, "uri": uri,
+                "clients": len(self.clients), "message": self.message}
+
+    def accept(self, r, w):
+        peer = w.get_extra_info("peername")
+        if (not peer or not _lan_ip(peer[0]) or (self.route[2] and peer[0] not in self.route[2])
+                or self.stop.is_set() or not self.port or len(self.clients) >= 128):
+            w.close()
+            return
+        task = asyncio.create_task(self.pipe(r, w))
+        self.clients.add(task)
+        task.add_done_callback(self.clients.discard)
+
+    async def pipe(self, r, w):
+        upstream = None
+        try:
+            reader, upstream = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.inner), 2)
+            await asyncio.gather(_lan_pipe(r, upstream), _lan_pipe(reader, w))
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            if upstream:
+                upstream.close()
+            w.close()
+
+    async def healthy(self):
+        return (not self.stop.is_set() and not updates.RELOADING and self.route == _phone_route(self.name)
+                and await asyncio.to_thread(_phone_gate, self.name))
+
+    async def serve(self, proc, path):
+        for _ in range(60):
+            if proc.returncode is not None or self.stop.is_set():
+                return
+            try:
+                _, w = await asyncio.open_connection("127.0.0.1", self.inner)
+                w.close()
+                break
+            except OSError:
+                await asyncio.sleep(.08)
+        else:
+            return
+        os.unlink(path)
+        if not await self.healthy():
+            return
+        server = await asyncio.start_server(self.accept, self.ip, 0, family=socket.AF_INET)
+        try:
+            self.port = server.sockets[0].getsockname()[1]
+            self.message = "共享中"
+            self.ready.set()
+            network_check = time.monotonic() + 5
+            while proc.returncode is None and not self.stop.is_set() and not updates.RELOADING:
+                if await asyncio.to_thread(self.stop.wait, 1) or not await self.healthy():
+                    break
+                if time.monotonic() >= network_check:
+                    if not any(n["ip"] == self.ip for n in await asyncio.to_thread(_phone_ips)):
+                        break
+                    network_check = time.monotonic() + 5
+            self.message = "共享已停止，重新开启后请重新扫码"
+        finally:
+            # wait_closed() may wait for every accepted connection. Revoke those first.
+            self.port = 0
+            server.close()
+            clients = list(self.clients)
+            for task in clients:
+                task.cancel()
+            await asyncio.gather(*clients, return_exceptions=True)
+
+    async def run(self):
+        if not await self.healthy():
+            return
+        self.message = "无法启动手机共享，请检查所选中转和本机 Mihomo"
+        with socket.socket() as tmp:
+            tmp.bind(("127.0.0.1", 0))
+            self.inner = tmp.getsockname()[1]
+        cfg = await asyncio.to_thread(_phone_config, self.route, self.inner, self.secret)
+        with tempfile.TemporaryDirectory(prefix="easycc-phone-") as d:
+            path = os.path.join(d, "config.yaml")
+            write_json(path, cfg)
+            proc = await asyncio.create_subprocess_exec(cbox_clash.core(), "-d", d, "-f", path, cwd=d,
+                       env={"HOME": d, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                await self.serve(proc, path)
+            finally:
+                if proc.returncode is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), 2)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+
+    def worker(self):
+        try:
+            asyncio.run(self.run())
+        except Exception as exc:
+            # Avoid logging endpoint details or credentials from subprocess errors.
+            self.message = "手机共享已关闭，请检查环境联网状态和中转配置（%s）" % type(exc).__name__
+        finally:
+            if self.message in ("共享中", "正在检查环境网络"):
+                self.message = "环境未联网或已暂停，手机共享已关闭"
+            self.stop.set()
+            self.ready.set()
+            self.secret = ""
+            self.route = ("", "", ())
+
+
+def _stop_phone(name):
+    share = _phones.get(name)
+    if share:
+        share.stop.set()
+
+
+def phone_action(name, body):
+    if not NAME_RE.fullmatch(name) or name not in env_names() or IS_WSL:
+        return {"ok": False, "message": "当前环境不支持手机共享"}
+    action = body.get("action", "status")
+    if action == "stop":
+        _stop_phone(name)
+    try:
+        ips = _phone_ips()
+        route = _phone_route(name)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"ok": False, "message": "请检查局域网地址和设备白名单"}
+    with _phone_lock:
+        share = _phones.get(name)
+        if action == "start":
+            ip = body.get("ip")
+            if not any(r["ip"] == ip for r in ips):
+                return {"ok": False, "message": "请选择电脑当前使用的局域网地址"}
+            if not route[0] or route[0] == "offline":
+                return {"ok": False, "message": "请先绑定代理并启动环境"}
+            if not cbox_clash.core():
+                return {"ok": False, "message": "请先安装 Clash Verge Rev 或 Mihomo"}
+            if not share or share.stop.is_set():
+                share = _phones[name] = PhoneShare(name, ip, route)
+                share.thread = threading.Thread(target=share.worker, daemon=True, name="easycc-phone")
+                share.thread.start()
+    if share and action == "start" and not share.ready.wait(15):
+        share.stop.set()
+        return {"ok": False, "message": "启动共享超时，请重试"}
+    if share and action == "stop":
+        share.thread.join(4)
+    status = share.status() if share else {"active": False, "message": "共享已关闭"}
+    return dict(status, ok=True, ips=ips, allowed=route[2], chained=bool(route[1]))
+
+
 def _host_gateway_ips():
     """虚拟机 / 容器眼里的「本机」地址（环境的代理填了它，其实就是这台电脑上的代理）"""
     ips = {"host.internal", "host.docker.internal", "host.containers.internal", "127.0.0.1", "localhost"}
@@ -4584,6 +4814,10 @@ def clash_share(kind, ident, lan_ip="", reset=False):
     ip = lan_ip if lan_ip and any(i["ip"] == lan_ip for i in ips) else (ips[0]["ip"] if ips else "")
     text, warn = clash_config(kind, ident, ip)
     if not text:
+        if kind == "env" and NAME_RE.fullmatch(ident):
+            conf = read_env(os.path.join(inst_dir(ident), "conf/config.env"))
+            if parse_proxy(conf.get("RELAY_URL", ""))["host"].endswith(cbox_clash.SUFFIX):
+                return {"ok": False, "phone": not IS_WSL, "message": "此环境使用独立中转，无法直接导出 Clash 订阅"}
         if kind == "proxy" and any(p["id"] == ident and p.get("relayId", "").startswith(cbox_clash.PREFIX) for p in proxies()):
             return {"ok": False, "message": "独立中转仅限本机，不能通过手机订阅分享"}
         return {"ok": False, "message": "没找到这个代理" if kind == "proxy" else "这个环境没有设置代理"}
@@ -4908,6 +5142,8 @@ class Handler(BaseHTTPRequestHandler):
             if name and name not in env_names():
                 return self.send(400, {})
             return self.send(200, windows_browsers(name))
+        if path == "/api/phone":
+            return self.send(200, phone_action(str(b.get("env") or ""), b))
         if path == "/api/lan/devices":
             return self.send(200, lan_devices())
         if path == "/api/pick-folder":
@@ -5023,6 +5259,9 @@ def main():
     if "--no-open" not in sys.argv:
         threading.Thread(target=open_window, args=(url,), daemon=True).start()
     server.serve_forever()
+    for share in list(_phones.values()):
+        share.stop.set()
+        share.thread.join(4)
     if updates.RELOADING:
         server.socket.set_inheritable(True)
         os.environ["EASYCC_RELOAD_SOCKET"] = str(server.socket.fileno())

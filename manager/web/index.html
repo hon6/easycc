@@ -1025,6 +1025,27 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
   <div class="df"><span class="spacer"></span><button class="btn" onclick="closeAll()">取消</button><button class="btn pri" id="xGo" onclick="doExport()">导出</button></div>
 </div>
 
+<div class="modal" id="mPhone" style="width:560px">
+  <div class="dh"><h2 id="phoneTitle">手机共享</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
+  <div class="dbody">
+    <div class="row" style="margin-bottom:var(--sp-2)"><b id="phoneRoute"></b><span class="spacer"></span><span class="tag" id="phoneStatus"></span></div>
+    <div class="f"><label for="phoneIP">电脑的局域网地址</label><select class="in" id="phoneIP"></select></div>
+    <div class="klpair">
+      <div id="phoneQr" class="klqr" hidden></div>
+      <div style="flex:1;min-width:200px;line-height:1.8">
+        <b>用 Shadowrocket 连接</b><br>
+        1. iPhone 和电脑接入同一局域网。<br>
+        2. 开启共享，在小火箭首页扫码。<br>
+        3. 选中 easyCC 节点，将全局路由设为「代理」并连接。
+      </div>
+    </div>
+    <div class="help" id="phoneAccess" style="margin-top:var(--sp-2);overflow-wrap:anywhere"></div>
+    <div class="help" style="margin-top:var(--sp-1)">仅支持 TCP。二维码含临时密钥，请勿转发。关闭窗口后仍会共享，停止共享或退出管理服务后需重新扫码。</div>
+    <div id="phoneNotice" role="status" style="margin-top:var(--sp-2)"></div>
+  </div>
+  <div class="df"><button class="btn" onclick="closeAll()">完成</button><span class="spacer"></span><button class="btn pri" id="phoneToggle">开启共享</button></div>
+</div>
+
 <!-- ===== 弹窗：手机订阅（Clash） ===== -->
 <div class="modal" id="mClash" style="width:580px">
   <div class="dh"><h2 id="cbTitle">手机订阅</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
@@ -1329,7 +1350,7 @@ function renderEnvs(){
         ${e.kind==="browser"?"":`<button class="ib" title="终端里运行默认 agent（在环境后台「Agent」里安装和切换）" data-a="claude" ${run?"":"disabled"}>${ICON.term}</button>
         <button class="ib" title="VS Code / Cursor" data-a="vscode" ${run?"":"disabled"}>${ICON.code}</button>`}
         <button class="ib" data-a="desktop" title="打开桌面 · 双向文本剪贴板" aria-label="打开桌面" ${run?"":"disabled"}>${ICON.monitor}</button></div></td>
-      <td>${st}${resHTML(e)}</td>
+      <td>${st}${e.phoneActive?'<button class="btn sm" data-a="phone" style="display:block;margin-top:4px">手机共享中</button>':""}${resHTML(e)}</td>
       <td class="time">${ago(e.lastOpened)}</td>
       <td><div class="ops">
         ${run?`<button class="btn sm pri" data-a="${e.kind==="browser"?"browser":e.kind==="desktop"?"desktop":"admin"}">打开</button>`:`<button class="btn sm pri" data-a="start" ${busy?"disabled":""}>${ICON.play}启动</button>`}
@@ -1425,6 +1446,7 @@ $("envRows").addEventListener("click",async e=>{
     let r;try{r=await api(`/api/envs/${n}/check`,{})}catch(x){r={ok:false,error:"请求失败"}}
     CHK[n]={ok:!!r.ok,msg:r.ok?`可用 · ${r.ip} · ${r.latency} ms`:"不可用："+(r.error||"")};
     toast(CHK[n].msg);await loadEnvs().catch(()=>renderEnvs())}
+  else if(a==="phone"){openPhone(n)}
   else if(a==="ports"){openPorts(n)}
   else if(a==="claude"){const r=await api(`/api/envs/${n}/terminal`,{what:"claude"});toast(r.message)}
   else if(a==="vscode"){toast("正在准备 VS Code，首次连接可能需要下载服务端…");const r=await api(`/api/envs/${n}/vscode`,{});toast(r.message)}
@@ -1443,7 +1465,8 @@ function showMenu(btn,env){
   const m=$("menu"),run=env.status==="running";
   m.innerHTML=`<button data-m="edit">编辑</button><button data-m="clone">复制环境</button>
     ${run&&env.nativeDesktop?'<button data-m="native">Mac 屏幕共享</button>':""}
-    ${env.offline?"":'<button data-m="clash">手机订阅（Clash）</button>'}
+    ${env.offline||SYS.wsl?"":'<button data-m="phone">手机共享（小火箭）</button>'}
+    ${env.offline||env.relayId?.startsWith("clash:")?"":'<button data-m="clash">手机订阅（Clash）</button>'}
     ${run?`${env.kind!=="dev"?`<button data-m="admin">环境后台</button>`:""}<button data-m="shell">打开终端（不启动 Claude）</button><hr><button data-m="restart">重启</button><button data-m="stop">停止</button>`:""}
     <hr><button data-m="rm" class="danger">删除环境</button>`;
   const r=btn.getBoundingClientRect();m.style.display="block";
@@ -1451,6 +1474,7 @@ function showMenu(btn,env){
   m.onclick=async e=>{const x=e.target.closest("[data-m]");if(!x)return;m.style.display="none";const k=x.dataset.m,n=env.name;
     if(k==="link")openUrlModal("",n);
     if(k==="cloudforce"){if(!confirm("用本机的 "+n+" 覆盖云端版本？别的电脑同步上去的改动会丢。"))return;const r=await api(`/api/envs/${n}/cloud-push`,{force:true});toast(r.ok?"开始强制同步":r.message);if(r.ok)pollFast()}
+    if(k==="phone")openPhone(n);
     if(k==="clash")openClash("env",n);
     if(k==="native"){
       const r=await api(`/api/envs/${n}/native-desktop`,{});
@@ -1578,7 +1602,7 @@ async function openEditor(env){
   $("eUDP").checked=!!(env&&env.udp);syncUdp();$("testRes").innerHTML="";renderPick();dtab("base");
   $("mask").classList.add("on");$("drawer").classList.add("on");setTimeout(()=>(env?$("eGroup"):$("eName")).focus(),250);
 }
-function closeAll(){if(closeBench){closeBench();return}logJob="";pxSession++;clearTimeout(pxExpiry);$("nodesUrl").value="";$("nodesFile").value="";$("nativePass").textContent="";$("pxPass").value="";$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
+function closeAll(){if(closeBench){closeBench();return}hidePhone();logJob="";pxSession++;clearTimeout(pxExpiry);$("nodesUrl").value="";$("nodesFile").value="";$("nativePass").textContent="";$("pxPass").value="";$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeAll()});
 function drawerProxy(){return pMode==="offline"?{offline:true,udp:false,relay:""}:pMode==="lib"?{proxyId:pPicked}:{proxy:{type:eType,host:$("eHost").value.trim(),port:$("ePort").value.trim(),user:$("eUser").value,pass:$("ePass").value}}}
 function renderTest(r){
@@ -2409,11 +2433,62 @@ async function cleanStorage(){
   const r=await api("/api/storage/clean",{});toast("开始清理");showLog(r.job);pollFast();watchStorageJob(r.job)}
 function watchStorageJob(id){const t=setInterval(async()=>{const js=await api("/api/jobs").catch(()=>null);const j=js&&js.jobs&&js.jobs.find(x=>x.id===id);
   if(!j||j.state==="done"||j.state==="failed"){clearInterval(t);loadStorage(true);loadSystem();loadEnvs()}},3000);loadStorage()}
+let phoneSession=null;
+function hidePhone(){
+  clearTimeout(phoneSession?.timer);phoneSession=null;
+  $("phoneQr").replaceChildren();$("phoneQr").hidden=true;
+}
+function openPhone(name){
+  hidePhone();
+  $("phoneTitle").textContent="手机共享 · "+name;
+  $("phoneIP").replaceChildren();$("phoneNotice").textContent="正在读取环境网络…";
+  $("phoneStatus").textContent=$("phoneRoute").textContent=$("phoneAccess").textContent="";
+  $("phoneToggle").textContent="开启共享";busyButton($("phoneToggle"),false);$("phoneToggle").disabled=true;
+  phoneSession={name,active:false};openModal("mPhone");refreshPhone();
+}
+async function refreshPhone(action="status"){
+  const session=phoneSession,btn=$("phoneToggle"),select=$("phoneIP"),qr=$("phoneQr");
+  if(!session||session.pending)return;
+  clearTimeout(session.timer);session.pending=true;
+  const changed=action!=="status";
+  if(changed){busyButton(btn,true);select.disabled=true;$("phoneNotice").textContent=action==="start"?"正在启动独立转发…":"正在断开连接…"}
+  try{
+    const r=await api("/api/phone",{env:session.name,action,ip:select.value});
+    if(phoneSession!==session)return;
+    if(!r.ok){$("phoneNotice").textContent=r.message;return}
+    if(session.active!==r.active)loadEnvs().catch(()=>{});
+    session.active=r.active;
+    const ip=r.active?r.ip:select.value;
+    if([...select.options].map(o=>o.value).join()!==r.ips.map(i=>i.ip).join()){
+      select.replaceChildren(...r.ips.map(i=>new Option(i.ip+" · "+i.iface,i.ip)));
+      if(r.ips.some(i=>i.ip===ip))select.value=ip;
+    }
+    $("phoneRoute").textContent=r.chained?"手机 → 电脑 → 中转 → 落地":"手机 → 电脑 → 落地";
+    $("phoneStatus").textContent=r.active?"共享中 · "+r.clients+" 个连接":"未共享";
+    $("phoneAccess").textContent=r.allowed.length?"仅允许白名单 IP，确认手机地址在其中。"+r.allowed.join("、"):"同一局域网内持有二维码的设备可以使用。可在「网络」填写 IP 白名单限制设备。";
+    if(session.uri!==r.uri){
+      session.uri=r.uri;
+      qr.innerHTML=r.active?qrSvg(r.uri,4):"";
+      qr.hidden=!r.active;
+    }
+    $("phoneNotice").textContent=!r.ips.length?"未找到局域网地址，请检查 Wi-Fi 或网线。":r.active?"入口 "+r.ip+":"+r.port+" · 请保持电脑和环境运行。":r.message;
+    btn.textContent=r.active?"停止共享":"开启共享";
+  }catch{if(phoneSession===session)$("phoneNotice").textContent="无法获取共享状态，请重新打开。"}
+  finally{
+    if(phoneSession===session){
+      session.pending=false;busyButton(btn,false);btn.disabled=!session.active&&!select.value;
+      select.disabled=session.active;
+      if(session.active)session.timer=setTimeout(()=>refreshPhone(),2500);
+    }
+  }
+}
+$("phoneToggle").onclick=()=>refreshPhone(phoneSession?.active?"stop":"start");
+
 /* ---------- 手机订阅（Clash） ---------- */
 let CB={};
-function qrSvg(text){try{const q=qrcode(0,"M");q.addData(unescape(encodeURIComponent(text)));q.make();return q.createSvgTag({cellSize:4,margin:0,scalable:true})}catch(e){return""}}
+function qrSvg(text,margin=0){try{const q=qrcode(0,"M");q.addData(unescape(encodeURIComponent(text)));q.make();return q.createSvgTag({cellSize:4,margin,scalable:true})}catch(e){return""}}
 async function openClash(kind,id,ip,reset){
-  const r=await api("/api/clash",{[kind]:id,ip:ip||"",reset:!!reset});if(!r.ok){toast(r.message);return}
+  const r=await api("/api/clash",{[kind]:id,ip:ip||"",reset:!!reset});if(!r.ok){if(r.phone)return openPhone(id);toast(r.message);return}
   CB={kind,id,ip:r.ip,url:r.url};
   $("cbTitle").textContent="手机订阅 · "+r.title;$("cbWho").textContent=kind==="env"?"环境 "+r.title:"代理 "+r.title;
   $("cbQr").innerHTML=r.url?qrSvg(r.url):'<div class="c-mute" style="color:#666;font-size:12px;padding:20px;text-align:center">没有局域网地址，<br>请保存为文件</div>';
