@@ -11,10 +11,10 @@ import cbox_updates as updates
 
 release = root / "dist"
 prefix = "easyCC-Recovery/"
-with zipfile.ZipFile(release / "easycc-windows-recovery-105r4-106r3.zip", "w", zipfile.ZIP_DEFLATED) as out:
+with zipfile.ZipFile(release / "easycc-windows-recovery-105r5-106r4.zip", "w", zipfile.ZIP_DEFLATED) as out:
     out.writestr(prefix + "Repair.cmd", (here / "Repair.cmd").read_text().replace("\n", "\r\n").encode())
     out.write(here / "recover.py", prefix + "recover.py")
-    for version, revision in (("0.10.5", 4), ("0.10.6", 3)):
+    for version, revision in (("0.10.5", 5), ("0.10.6", 4)):
         updates.BASE_VERSION = version
         folder = release / "hot" / version
         raw = (folder / "latest.json").read_bytes()

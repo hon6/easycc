@@ -230,3 +230,71 @@ class RelayHandshakeTests(unittest.TestCase):
                 manager._tunnel(px, "example.org", 443)
             connect.assert_called_once_with(("127.0.0.1", 1090), timeout=10)
             conn.close.assert_called_once()
+
+
+class ConnectionLogTests(unittest.TestCase):
+    def test_warning_is_reduced_to_stage_and_error(self):
+        line = ("[TCP] dial EASYCC_NODE (match Match/) 127.0.0.1:3000 --> private.example "
+                "error: dial tcp 198.18.4.3:8080: secret123: i/o timeout")
+        tag = clash._kernel_tag(line)
+        self.assertIn("i/o timeout", tag)
+        self.assertIn("Fake-IP", tag)
+        for private in ("127.0.0.1", "198.18.4.3", "8080", "secret", "private.example"):
+            self.assertNotIn(private, tag)
+        self.assertEqual(clash._kernel_tag("private message"), "")
+
+    def test_trace_can_be_polled_and_expires(self):
+        key = "5" * 32
+        def action():
+            clash.trace("等待握手")
+            self.assertIn("等待握手", clash.trace_lines(key)[-1])
+            self.assertFalse(clash.trace_lines("6" * 32))
+            return {"ok": False, "message": "secret"}
+        result = clash.traced(key, action, "test")
+        self.assertEqual(result["trace"], clash.trace_lines(key))
+        self.assertNotIn("secret", str(result["trace"]))
+        with patch.object(clash.time, "monotonic", return_value=float("inf")):
+            self.assertEqual(clash.trace_lines(key), [])
+
+    def test_trace_separates_relay_and_landing_and_redacts_password(self):
+        route = {"host":"private.example","port":1080,"user":"account","pass":"secret",
+                 "relay":{"host":"127.0.0.1","port":12222}}
+        def action():
+            with patch.object(manager.socket, "create_connection") as dial:
+                dial.return_value.recv.side_effect = [b"\x05\x00", b"\x05\x00\x00\x01", bytes(6),
+                                                       b"\x05\x02", b"\x01\x01"]
+                with self.assertRaises(ValueError):
+                    manager._tunnel(route, "target.example", 443)
+                dial.assert_called_once()
+            return {"ok": False}
+        log = "\n".join(clash.traced("7"*32, action, "test")["trace"])
+        self.assertIn("中转入口", log)
+        self.assertIn("中转到落地 · 用户名或密码错误", log)
+        for word in ("account", "secret", "127.0.0.1", "private.example", "target.example"):
+            self.assertNotIn(word, log)
+
+
+class NativeRelayTests(unittest.TestCase):
+    def setUp(self):
+        import os
+        d = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"EASYCC_WSL":"1","EASYCC_HOME":d+"/.easycc","HOME":d}))
+        self.enterContext(patch.object(clash, "_legacy_link"))
+        self.enterContext(patch.object(clash, "_native_ready", return_value=True))
+
+    def test_activation_requires_probe(self):
+        with patch.object(clash, "_probe_windows", return_value=False):
+            self.assertFalse(clash.switch_native(True)["ok"])
+            self.assertFalse(clash.native_enabled())
+
+    def test_windows_mode_is_shared_with_forwarder(self):
+        with patch.object(clash, "_probe_windows", return_value=True):
+            self.assertTrue(clash.switch_native(True)["ok"])
+        env = {}
+        clash.forwarder_env(env)
+        launcher = Path(clash.core())
+        self.assertEqual(launcher.parent, Path(env["PATH"].split(":")[0]))
+        self.assertIn("bridge.exe", launcher.read_text())
+        self.assertNotIn('os.execv(root / "mihomo"', launcher.read_text())
+        self.assertTrue(clash.switch_native(False)["ok"])
+        self.assertFalse(clash.native_enabled())

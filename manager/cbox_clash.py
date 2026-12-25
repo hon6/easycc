@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from urllib.parse import urlsplit
 
 from cbox_import import LIMIT, SafeConfig, VERGE_DIR, clash_dirs, yaml
@@ -107,10 +108,133 @@ def _node_dns():
     return {}
 
 
-def _legacy_bin(root):
+# Windows executable integrity is checked both at provisioning and at every launch.
+NATIVE_FILES = {
+    "bridge.exe": "f211d798bdf8d5dc320a945b0d15ab0a6fd31e496c71a54558d42117969aef94",
+    "mihomo.exe": "b52a72e207ada0074425e75e7bdf8c0cfdf30d5db507a6d9bc52acd7efa1a74b",
+}
+
+# The installed 0.10.5/6 gateway starts its own process with a minimal environment.
+# Run the very same private launcher from the manager and the older gateway.
+_NATIVE_SCRIPT = r"""import asyncio, hashlib, signal, struct
+
+async def native(cfg, settings):
+    directory = Path(settings["folder"])
+    for filename, digest in PINNED.items():
+        with (directory / filename).open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                raise ValueError("invalid native component")
+    env = dict(os.environ)
+    interop = settings.get("interop")
+    if interop and Path(interop).is_socket():
+        env["WSL_INTEROP"] = interop
+    proc = await asyncio.create_subprocess_exec(str(directory / "bridge.exe"),
+        cwd=directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    reader, writer = proc.stdout, proc.stdin
+    clients = {}
+    seq = 0
+
+    def send(index, chunk):
+        writer.write(struct.pack("!II", index, 0xffffffff if chunk is None else len(chunk)) + (chunk or b""))
+
+    async def client(r, w):
+        nonlocal seq
+        if len(clients) >= 500 or writer.is_closing():
+            w.close()
+            return
+        seq += 1
+        index = seq
+        clients[index] = w
+        try:
+            send(index, None)
+            while True:
+                packet = await r.read(32768)
+                if not packet:
+                    break
+                send(index, packet)
+                await writer.drain()
+        except (OSError, RuntimeError):
+            pass
+        finally:
+            clients.pop(index, None)
+            w.close()
+            if not writer.is_closing():
+                send(index, b"")
+
+    async def replies():
+        while True:
+            index, length = struct.unpack("!II", await reader.readexactly(8))
+            if not index or length > 32768:
+                raise ValueError("invalid response")
+            chunk = await reader.readexactly(length)
+            w = clients.get(index)
+            if w is None or w.is_closing():
+                continue
+            if not length or w.transport.get_write_buffer_size() > 2097152:
+                w.close()
+                continue
+            try:
+                w.write(chunk)
+            except OSError:
+                w.close()
+
+    main = asyncio.current_task()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
+    try:
+        payload = json.dumps(cfg).encode()
+        writer.write(struct.pack("!I",len(payload))+payload)
+        await writer.drain()
+        if await asyncio.wait_for(reader.readexactly(13), 8) != struct.pack("!II",0,5) + b"ready":
+            raise ValueError("native relay unavailable")
+        async with await asyncio.start_server(client, "127.0.0.1", cfg["socks-port"]):
+            await replies()
+    finally:
+        for w in list(clients.values()):
+            w.close()
+        writer.close()
+        try:
+            await asyncio.wait_for(proc.wait(), 1.2)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+try:
+    asyncio.run(native(cfg, json.loads((root / "windows" / "native.json").read_text())))
+except asyncio.CancelledError:
+    pass
+except Exception:
+    print("easycc-native-launch-failed", file=sys.stderr)
+    sys.exit(1)
+sys.exit(0)
+"""
+
+
+def native_enabled():
+    return os.environ.get("EASYCC_WSL") == "1" and (_component_dir() / "windows-enabled").is_file()
+
+
+def _native_folder():
+    base = Path(os.environ.get("EASYCC_HOME", ""))
+    if not base.is_absolute() or base.name != ".easycc":
+        raise ValueError("无法定位 Windows 应用目录")
+    return base / "_components" / ("native-" + NATIVE_FILES["bridge.exe"][:16])
+
+
+def _atomic_text(path, value, executable=False):
+    if path.exists() and path.read_text() == value:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        f.write(value)
+    if executable:
+        os.chmod(f.name, 0o700)
+    os.replace(f.name, path)
+
+
+def _legacy_bin(root, *, native=None):
     # 0.10.5/6 forwarders clear the child environment. Apply the same WSL QUIC
     # settings at the private component entry point without changing system PATH.
-    folder = root / "wsl"
+    native = native_enabled() if native is None else native
+    folder = root / ("windows" if native else "wsl")
     folder.mkdir(mode=0o700, exist_ok=True)
     launcher = folder / "mihomo"
     # The legacy forwarder builds its own config before invoking this launcher.
@@ -125,24 +249,21 @@ cfg = json.loads(path.read_bytes())
 if cfg.get("rules") != ["MATCH,EASYCC_NODE"] or len(cfg["proxies"]) != 1:
     sys.exit(1)
 cfg["tcp-concurrent"] = True
-dns = json.loads((root / "wsl" / "dns.json").read_text())
+dns = json.loads((Path(__file__).resolve().parent / "dns.json").read_text())
 if dns:
     cfg["dns"] = dns
-path.write_text(json.dumps(cfg))
+"""
+    if native:
+        settings = {"folder": str(_native_folder()), "interop": os.environ.get("WSL_INTEROP", "")}
+        _atomic_text(folder / "native.json", json.dumps(settings))
+        script += "PINNED = " + repr(NATIVE_FILES) + "\n" + _NATIVE_SCRIPT
+    else:
+        script += """path.write_text(json.dumps(cfg))
 os.environ.update(QUIC_GO_DISABLE_GSO="1", QUIC_GO_DISABLE_ECN="1")
 os.execv(root / "mihomo", ["mihomo", *args])
 """
-    dns_path = folder / "dns.json"
-    settings = json.dumps(_node_dns())
-    if not dns_path.exists() or dns_path.read_text() != settings:
-        with tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False) as f:
-            f.write(settings)
-        os.replace(f.name, dns_path)
-    if not launcher.exists() or launcher.read_text() != script:
-        with tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False) as f:
-            f.write(script)
-        os.chmod(f.name, 0o700)
-        os.replace(f.name, launcher)
+    _atomic_text(folder / "dns.json", json.dumps(_node_dns()))
+    _atomic_text(launcher, script, executable=True)
     return folder
 
 
@@ -150,7 +271,7 @@ def forwarder_env(env):
     if os.environ.get("EASYCC_WSL") != "1":
         return
     root = _component_dir()
-    if os.access(root / "mihomo", os.X_OK):
+    if native_enabled() or os.access(root / "mihomo", os.X_OK):
         try:
             env["PATH"] = str(_legacy_bin(root)) + os.pathsep + env.get("PATH", "")
             _legacy_link()
@@ -159,8 +280,133 @@ def forwarder_env(env):
             pass
 
 
+NATIVE_ARCHIVE = "native-win64-f211d798.zip"
+NATIVE_SIZE = 26410790
+NATIVE_DIGEST = "11ae21994a33a291eb742a084057482342ce9ca008495a64a60f9eaf38021d73"
+_native_busy = False
+
+
+def _native_ready():
+    try:
+        folder = _native_folder()
+        return all((folder / name).is_file() for name in NATIVE_FILES)
+    except (OSError, ValueError):
+        return False
+
+
+def _native_download(root):
+    global _downloaded
+    archive = root / (NATIVE_ARCHIVE + ".part")
+    if archive.is_symlink():
+        raise ValueError("中转组件缓存路径异常")
+    offset = archive.stat().st_size if archive.exists() else 0
+    if offset > NATIVE_SIZE:
+        offset = 0
+    _downloaded = offset
+    if offset < NATIVE_SIZE:
+        conn = http.client.HTTPSConnection("easycc.betac.cn", timeout=35)
+        try:
+            headers = {"Range": "bytes=%d-" % offset} if offset else {}
+            conn.request("GET", urlsplit(COMPONENT).path + NATIVE_ARCHIVE, headers=headers)
+            response = conn.getresponse()
+            if response.status == 200:
+                offset = _downloaded = 0
+            elif response.status != 206 or response.getheader("Content-Range") != "bytes %d-%d/%d" % (offset, NATIVE_SIZE-1, NATIVE_SIZE):
+                raise OSError("download failed")
+            with archive.open("ab" if offset else "wb") as f:
+                while _downloaded < NATIVE_SIZE:
+                    chunk = response.read(min(131072, NATIVE_SIZE - _downloaded))
+                    if not chunk:
+                        raise OSError("short download")
+                    f.write(chunk)
+                    _downloaded += len(chunk)
+        finally:
+            conn.close()
+    with archive.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if digest != NATIVE_DIGEST:
+        archive.unlink()
+        raise ValueError("原生组件校验失败，已清除损坏的缓存。")
+    folder = _native_folder()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or folder.parent.is_symlink():
+        raise ValueError("原生组件安装目录异常")
+    with zipfile.ZipFile(archive) as z, tempfile.TemporaryDirectory(dir=folder) as d:
+        for filename, expected in NATIVE_FILES.items():
+            data = z.read(filename)
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError("原生组件文件校验失败")
+            tmp = Path(d) / filename
+            tmp.write_bytes(data)
+            tmp.chmod(0o700)
+            tmp.replace(folder / filename)
+    archive.unlink()
+
+
+def _probe_windows(root):
+    # Only a local SOCKS login. No subscription credentials or remote traffic.
+    launcher = _legacy_bin(root, native=True) / "mihomo"
+    with socket.socket() as temp:
+        temp.bind(("127.0.0.1", 0))
+        port = temp.getsockname()[1]
+    user, password = secrets.token_hex(8), secrets.token_hex(24)
+    cfg = config({"type": "socks5", "server": "127.0.0.1", "port": 1}, port, user, password)
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "config.yaml"
+        path.write_text(json.dumps(cfg))
+        p = subprocess.Popen([launcher, "-f", path], stdin=subprocess.DEVNULL, cwd=d,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(120):
+                if p.poll() is not None:
+                    break
+                try:
+                    if ready(port, user, password):
+                        return True
+                except OSError:
+                    pass
+                time.sleep(.1)
+            return False
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+
+
+def switch_native(enable):
+    global _downloaded, _native_busy
+    if os.environ.get("EASYCC_WSL") != "1" or type(enable) is not bool:
+        return {"ok": False, "message": "仅 Windows 支持此选项"}
+    if not _install_lock.acquire(False):
+        return {"ok": False, "message": "组件正在安装"}
+    try:
+        _downloaded, _native_busy = 0, True
+        root = _component_dir()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker = root / "windows-enabled"
+        if not enable:
+            marker.unlink(missing_ok=True)
+            return {"ok": True}
+        _legacy_link()
+        if not _native_ready():
+            _native_download(root)
+        if not _probe_windows(root):
+            return {"ok": False, "message": "Windows 原生内核未通过本机启动验证，请检查 WSL 互操作和应用权限。"}
+        _atomic_text(marker, "enabled")
+        return {"ok": True}
+    except (OSError, ValueError, http.client.HTTPException, zipfile.BadZipFile, yaml.YAMLError, KeyError):
+        return {"ok": False, "message": "原生组件安装失败，请检查网络与目录权限，重试可续传。"}
+    finally:
+        _native_busy = False
+        _install_lock.release()
+
+
 def component_status():
-    return {"busy": _install_lock.locked(), "received": _downloaded, "total": ARCHIVE_SIZE}
+    return {"busy": _install_lock.locked(), "received": _downloaded, "total": NATIVE_SIZE if _native_busy else ARCHIVE_SIZE}
 
 
 def install_component():
@@ -213,6 +459,8 @@ def install_component():
 
 def core():
     if os.environ.get("EASYCC_WSL") == "1":
+        if native_enabled():
+            return str(_legacy_bin(_component_dir()) / "mihomo")
         for binary in (WSL_CORE, str(_component_dir() / "mihomo")):
             if os.access(binary, os.X_OK):
                 return binary
@@ -326,6 +574,7 @@ def options():
     items = [{"id": k, "name": v["name"], "type": v["type"]} for k, v in entries.items()]
     result = {"nodes": items, "message": message}
     if items and os.environ.get("EASYCC_WSL") == "1":
+        result.update(windows=True, native=native_enabled(), nativeReady=_native_ready())
         selected, expires = _profile_hints()
         result["selected"] = [item["id"] for item in items if item["name"] in selected]
         if expires and expires <= time.time():
@@ -368,6 +617,97 @@ def ready(port, user, password):
             return reader.read(2) == bytes([1, 0])
 
 
+# Diagnostic text is assembled from fixed labels and timings. No raw subprocess
+# output, URLs, credentials, IPs or provider-supplied names go into the trace.
+_trace_context = threading.local()
+_traces = {}
+_trace_lock = threading.Lock()
+
+
+def trace(message):
+    sink = getattr(_trace_context, "sink", None)
+    if sink:
+        sink(message)
+
+
+def trace_lines(key):
+    with _trace_lock:
+        item = _traces.get(key)
+        return list(item[1]) if item and time.monotonic() - item[0] < 300 else []
+
+
+def traced(key, action, version, *, standalone=False):
+    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+        return action()
+    start, lines = time.monotonic(), []
+    with _trace_lock:
+        for old in list(_traces):
+            if start - _traces[old][0] >= 300:
+                del _traces[old]
+        if len(_traces) >= 64:
+            del _traces[next(iter(_traces))]
+        _traces[key] = (start, lines)
+
+    last, repeats = "", 0
+    def emit(message):
+        nonlocal last, repeats
+        with _trace_lock:
+            repeats = repeats + 1 if message == last else 1
+            last = message
+            if repeats > 2:
+                lines.pop()
+            suffix = "（重复 %d 次）" % (repeats - 1) if repeats > 1 else ""
+            lines.append("+%5d ms  %s%s" % (1000 * (time.monotonic() - start), message, suffix))
+            del lines[:-80]
+
+    _trace_context.sink = emit
+    try:
+        emit("easyCC %s · %s · %s" % (version, time.strftime("%H:%M:%S"), "仅测中转" if standalone else "完整链路测试"))
+        result = action()
+        emit("测试通过" if result.get("ok") else "测试失败")
+        return dict(result, trace=list(lines))
+    finally:
+        _trace_context.sink = None
+
+
+def error_tag(exc):
+    import ssl
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "TLS 证书验证失败"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS 握手失败"
+    if isinstance(exc, socket.gaierror):
+        return "DNS 解析失败"
+    if isinstance(exc, TimeoutError):
+        return "超时"
+    if isinstance(exc, ConnectionRefusedError):
+        return "连接被拒绝"
+    if isinstance(exc, ConnectionResetError):
+        return "对端重置连接"
+    if isinstance(exc, ConnectionError):
+        return "连接中断"
+    if isinstance(exc, OSError):
+        return "系统错误 %s" % (exc.errno if type(exc.errno) is int else "-")
+    return "响应异常"
+
+
+def _kernel_tag(line):
+    text = line.lower()
+    if "dial easycc_node" not in text or "error:" not in text:
+        return ""
+    detail = text.split("error:", 1)[1]
+    # Preserve the useful low-level error identifiers only.
+    tags = [s for s in ("dial tcp", "dial udp", "dns resolve", "no such host", "lookup",
+            "no route to host", "network is unreachable", "connection refused",
+            "authentication failed", "unauthorized", "certificate", "x509", "tls handshake",
+            "i/o timeout", "context deadline exceeded", "no recent network activity",
+            "connection reset by peer", "actively refused", "wsasend", "connectex",
+            "failed to respond", "permission denied", "eof", "wsaioctl", "listen udp", "winapi error #10045", "connection timed out") if s in detail]
+    if re.search(r"\b198\.(18|19)\.\d+\.\d+\b",detail):
+        tags.append("解析地址落在 198.18.0.0/15，请检查 Fake-IP")
+    return " / ".join(tags) or "拨号失败（无匹配错误码）"
+
+
 def _diagnosis(line, protocol):
     # Keep only a fixed classification. Never store the raw diagnostic, host or account.
     message = line.lower()
@@ -375,10 +715,10 @@ def _diagnosis(line, protocol):
         return ""
     detail = message.split("error:", 1)[1]
     for patterns, reason in (
-        (("dns resolve", "no such host", "lookup ", "couldn't find ip"), "中转节点域名解析失败，请检查 WSL 网络和节点地址"),
+        (("dns resolve", "no such host", "lookup ", "couldn't find ip"), "中转节点域名解析失败，请检查 DNS 和节点地址"),
         (("authentication failed", "unauthorized", "invalid password"), "中转节点认证失败，请刷新订阅后重新选择节点"),
         (("x509:", "certificate", "tls handshake"), "中转节点 TLS 验证失败，请检查节点域名、证书和系统时间"),
-        (("network is unreachable", "no route to host"), "中转节点网络不可达，请检查 WSL 网络"),
+        (("network is unreachable", "no route to host"), "中转节点网络不可达，请检查网络路由"),
         (("connection refused",), "中转连接被拒绝，请检查节点和端口"),
         (("deadline exceeded", "timeout", "timed out", "no recent network activity"),
          "独立中转连接超时"),
@@ -388,10 +728,23 @@ def _diagnosis(line, protocol):
     return ""
 
 
-def _read_warnings(proc, protocol):
+def _read_warnings(proc, protocol, emit=None):
     with proc.stdout as output:
         for line in output:
-            reason = _diagnosis(line.decode("utf-8", errors="replace"), protocol)
+            text = line.decode("utf-8", errors="replace")
+            reason = _diagnosis(text, protocol)
+            if text.strip() == "easycc-native-launch-failed":
+                reason = "Windows 原生组件启动失败，请检查 WSL 互操作与文件权限"
+            if emit:
+                tag = _kernel_tag(text)
+                if tag:
+                    emit("Mihomo · %s · %s" % (protocol.upper(), tag))
+                elif text.strip() == "easycc-native-launch-failed":
+                    emit(reason)
+                elif "initial configuration error" in text.lower():
+                    emit("Mihomo 配置解析失败")
+                elif "address already in use" in text.lower():
+                    emit("本地监听端口被占用")
             if reason:
                 proc.relay_error = reason
 
@@ -404,7 +757,10 @@ def activate(host, diagnose=False):
     node = nodes().get(PREFIX + host[:-len(SUFFIX)])
     binary = core()
     if not node or not binary:
+        trace("未找到所选节点或中转内核")
         raise ValueError(MISSING)
+    side = ("Windows 原生" if native_enabled() else "WSL") if os.environ.get("EASYCC_WSL") == "1" else "本机"
+    trace("%s · %s · 启动独立内核" % (side, node["type"].upper()))
     user, password = secrets.token_hex(8), secrets.token_hex(24)
     with socket.socket() as temp:
         temp.bind(("127.0.0.1", 0))
@@ -412,6 +768,11 @@ def activate(host, diagnose=False):
     with tempfile.TemporaryDirectory(prefix="easycc-node-") as d:
         path = Path(d) / "config.yaml"
         cfg = config(node, port, user, password)
+        try:
+            ipaddress.ip_address(node["server"])
+            trace("中转地址为 IP，无需 DNS")
+        except ValueError:
+            trace("中转地址为域名 · " + ("使用 Clash 节点 DNS" if cfg.get("dns") else "使用系统 DNS"))
         if diagnose:
             cfg["log-level"] = "warning"
         path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -424,9 +785,9 @@ def activate(host, diagnose=False):
                                 stderr=subprocess.STDOUT if diagnose else subprocess.DEVNULL)
         proc.relay_error = ""
         if diagnose:
-            threading.Thread(target=_read_warnings, args=(proc, node["type"]), daemon=True).start()
+            threading.Thread(target=_read_warnings, args=(proc, node["type"], getattr(_trace_context, "sink", None)), daemon=True).start()
         try:
-            for _ in range(70):
+            for _ in range(145 if native_enabled() else 70):
                 if proc.poll() is not None:
                     break
                 try:
@@ -434,10 +795,12 @@ def activate(host, diagnose=False):
                 except OSError:
                     started = False
                 if started:
+                    trace("本机中转监听及认证通过，尚未验证远端节点")
                     path.unlink()
                     yield {"host": "127.0.0.1", "port": port, "type": "socks5", "user": user, "pass": password}, proc
                     return
                 time.sleep(.075)
+            trace("独立内核未就绪 · " + ("启动超时" if proc.poll() is None else "进程退出 %s" % proc.returncode))
             raise ValueError("独立节点启动失败，请检查本机 Mihomo 和节点配置")
         finally:
             if proc.poll() is None:

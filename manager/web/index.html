@@ -891,6 +891,13 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
     <div class="f" style="margin-top:14px"><div class="row"><label for="pxRelay">链式代理 · 上游中转</label><span class="spacer"></span><button type="button" class="btn sm" id="pxFind" style="display:none" title="先检查所选节点，再尝试其他节点，最多 5 个。仅通过中转验证 HTTPS，不发送落地账号或密码。">查找可用中转</button><button type="button" class="btn sm" id="pxRefresh">刷新节点</button></div><select class="in" id="pxRelay"></select>
     <p class="help" id="pxRelayHint"></p>
     <div class="c-warn" id="pxExpired" hidden></div>
+    <div id="pxWinBox" hidden>
+      <div class="row"><span id="pxEngine" class="help"></span><span class="spacer"></span>
+        <button class="btn sm" type="button" id="pxNative">启用 Windows 原生中转</button>
+      </div>
+      <div id="pxNativeState" class="help" role="status"></div>
+      <div class="help">Mihomo 1.19.36 · <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/LICENSE" target="_blank" rel="noopener">许可</a> · <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/source.tar.gz" target="_blank" rel="noopener">源码</a></div>
+    </div>
     <div id="pxInstallBox" hidden>
       <button type="button" class="btn sm" id="pxInstall">安装独立中转组件（24 MB）</button>
       <span class="help" id="pxInstallStatus" role="status"></span>
@@ -900,6 +907,10 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
     <label class="row"><input type="checkbox" class="cb" id="pxUDP">支持 UDP<span class="c-mute" id="pxUDPNote"></span></label>
     <p class="help" id="pxBound"></p>
     <div role="status" aria-live="polite" id="pxFeedback"></div>
+    <section id="pxLogBox" hidden>
+      <div class="row" style="margin:8px 0"><b>连接日志</b><span class="c-mute">已隐藏地址和账号</span><span class="spacer"></span><button class="btn sm" type="button" id="pxCopyLog">复制日志</button></div>
+      <pre class="log" style="height:140px;margin:0;user-select:text;overflow-wrap:anywhere" id="pxLog" tabindex="0"></pre>
+    </section>
   </div>
   <div class="df"><button class="btn" id="pxTest">测试连接</button><span class="spacer"></span><button class="btn" onclick="closeAll()">取消</button><button class="btn pri" id="pxSave" disabled>保存</button></div>
 </div>
@@ -1610,6 +1621,9 @@ function editProxy(p){
   const select=$("pxRelay"),hint=$("pxRelayHint"),independent=id=>id?.startsWith("clash:");
   let nodes=[],nodeError="",needsCore=false;
   const find=$("pxFind"),expired=$("pxExpired");
+  const native=$("pxNative"),winState=$("pxNativeState"),winBox=$("pxWinBox");
+  let windows=false,nativeOn=false,nativeReady=false;
+  winBox.hidden=true;winState.textContent="";busyButton(native,false);
   let selected=new Set(),verified="";
   find.style.display="none";busyButton(find,false);expired.hidden=true;
   const install=$("pxInstall"),installStatus=$("pxInstallStatus");
@@ -1634,6 +1648,7 @@ function editProxy(p){
   }
   function explainRelay(){
     const id=select.value;
+    winBox.hidden=!windows||!independent(id);
     if(needsCore&&independent(id)){hint.textContent=nodeError;return}
     hint.textContent=independent(id)?(nodes.some(n=>n.id===id)?"仅此代理使用该节点。电脑 Clash 保持原线路，节点断开不回退。":nodeError||"未找到该独立节点，请重新选择并测试。")
       :id?"使用代理库中的中转。本机 Clash 端口会跟随电脑的选择。"
@@ -1648,12 +1663,47 @@ function editProxy(p){
   const session=++pxSession,test=$("pxTest"),save=$("pxSave"),status=$("pxFeedback");
   const udp=$("pxUDP"),form=$("mEditProxy").querySelector(".dbody");
   let token="",revision=0;
+  const log=$("pxLog"),box=$("pxLogBox");
+  box.hidden=true;log.textContent="";
+  $("pxCopyLog").onclick=async()=>{
+    try{await navigator.clipboard.writeText(log.textContent);toast("连接日志已复制")}
+    catch{const range=document.createRange();range.selectNodeContents(log);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range);toast("日志已选中，按 Ctrl+C 复制")}
+  };
+  let logs=[];
+  function resetLogs(){logs=[];log.textContent="正在准备测试…";box.hidden=false;box.scrollIntoView({block:"nearest"})}
+  async function tracedTest(path,data,label){
+    const traceId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+    const item={label,lines:["正在连接…"]},active=logs;
+    active.push(item);
+    let ended=false,reading=false;
+    const render=lines=>{
+      if(session!==pxSession||active!==logs||!lines?.length)return;
+      item.lines=lines;
+      const atEnd=log.scrollTop+log.clientHeight>=log.scrollHeight-22;
+      log.textContent=logs.map(e=>[e.label,...e.lines].join("\n")).join("\n\n");
+      if(atEnd)log.scrollTop=log.scrollHeight;
+    };
+    render(item.lines);
+    const timer=setInterval(async()=>{
+      if(ended||active!==logs||session!==pxSession){clearInterval(timer);return}
+      if(reading)return;reading=true;
+      try{const r=await api("/api/proxies/trace/"+traceId);if(!ended)render(r.lines)}catch{}finally{reading=false}
+    },600);
+    try{
+      const r=await api(path,{...data,traceId});
+      render(r.trace||[r.ok?"测试通过":"测试失败"]);return r;
+    }catch(e){render([...item.lines,"本机管理服务连接中断"]);throw e}
+    finally{ended=true;clearInterval(timer)}
+  }
   const refresh=$("pxRefresh");
   async function loadNodes(){
     busyButton(refresh,true);
     try{
       const r=await api("/api/proxies/clash-nodes");
       if(session!==pxSession)return;
+      windows=!!r.windows;nativeOn=!!r.native;nativeReady=!!r.nativeReady;
+      $("pxEngine").textContent=nativeOn?"中转内核 · Windows 原生":"中转内核 · WSL";
+      native.textContent=nativeOn?"切回 WSL":"启用 Windows 原生中转";
       needsCore=!!r.needsCore;$("pxInstallBox").hidden=!needsCore;
       nodes=r.nodes||[];nodeError=r.message||"";selected=new Set(r.selected||[]);
       find.style.display=nodes.length&&!needsCore&&Array.isArray(r.selected)?"":"none";
@@ -1664,6 +1714,29 @@ function editProxy(p){
       if(session===pxSession){find.style.display="none";expired.hidden=true;nodes=[];nodeError="读取本地 Clash 节点失败";relayChoices(select.value)}
     }finally{if(session===pxSession)busyButton(refresh,false)}
   }
+  native.onclick=async()=>{
+    if(native.disabled||test.disabled||refresh.disabled||install.disabled)return;
+    const warning=nativeOn?"切回 WSL 独立内核？":(nativeReady?"":"将下载约 25 MiB 的已校验组件。")+"启用 Windows 原生独立中转？";
+    if(!confirm(warning+"\n\n此设置适用于本机所有 easyCC 独立节点，不修改 Clash。正在运行的环境重启后生效。"))return;
+    invalidate();verified="";busyButton(native,true);test.disabled=true;refresh.disabled=true;install.disabled=true;find.disabled=true;
+    winState.textContent=nativeOn?"正在切换…":"正在准备并验证 Windows 组件…";
+    const timer=setInterval(async()=>{
+      if(session!==pxSession){clearInterval(timer);return}
+      try{
+        const r=await api("/api/proxies/clash-core");
+        if(session===pxSession&&native.disabled&&r.busy&&r.received)
+          winState.textContent=r.received===r.total?"正在校验文件和本机监听…":`下载中 · ${(r.received/1048576).toFixed(1)} / ${(r.total/1048576).toFixed(1)} MiB`;
+      }catch{}
+    },750);
+    try{
+      const r=await api("/api/proxies/windows-relay",{enabled:!nativeOn});
+      if(session!==pxSession)return;
+      if(!r.ok){winState.textContent=r.message||"切换失败";return}
+      await loadNodes();
+      if(session===pxSession){winState.textContent="已切换，请重新测试。正在运行的环境重启后生效。";box.hidden=true}
+    }catch{if(session===pxSession)winState.textContent="本机服务连接中断，请刷新节点确认状态。"}
+    finally{clearInterval(timer);if(session===pxSession){busyButton(native,false);test.disabled=false;refresh.disabled=false;install.disabled=false;find.disabled=false}}
+  };
   install.onclick=async()=>{
     if(install.disabled)return;
     busyButton(install,true);refresh.disabled=true;invalidate();
@@ -1697,7 +1770,7 @@ function editProxy(p){
     feedback("保存前请先测试连接。");
   }
   udp.checked=p.udp??ENVS.some(e=>e.proxyId===p.id&&e.udp);busyButton(test,false);busyButton(save,false);invalidate();
-  form.oninput=form.onchange=invalidate;
+  form.oninput=form.onchange=()=>{invalidate();logs=[];box.hidden=true;log.textContent=""};
   function draft(){
     const data={id:p.id,relayId:$("pxRelay").value,pass:$("pxPass").value,clearPassword:$("pxClear").checked};
     keys.forEach(k=>data[k]=field(k).value.trim());
@@ -1709,7 +1782,7 @@ function editProxy(p){
     const first=select.value,valid=()=>session===pxSession&&revision===current;
     const rank=n=>n.id===first?0:selected.has(n.id)?1:2;
     const list=[...nodes].sort((a,b)=>rank(a)-rank(b)).slice(0,5);
-    verified="";busyButton(find,true);test.disabled=true;refresh.disabled=true;
+    resetLogs();verified="";busyButton(find,true);native.disabled=true;test.disabled=true;refresh.disabled=true;
     let done=0,match=null,reason="",complete;
     const matched=new Promise(resolve=>{complete=resolve});
     const progress=()=>feedback(`正在验证中转 HTTPS · ${done}/${list.length} · 不发送落地账号或密码`);
@@ -1718,7 +1791,7 @@ function editProxy(p){
       while(valid()&&!match&&queue.length){
         const n=queue.shift();
         let result;
-        try{result=await api("/api/proxies/test-relay",{relayId:n.id})}
+        try{result=await tracedTest("/api/proxies/test-relay",{relayId:n.id},"中转 "+(list.indexOf(n)+1)+" · "+n.type.toUpperCase())}
         catch{result={ok:false,message:"无法连接本机服务"}}
         if(!valid()||match)return;
         done++;
@@ -1736,16 +1809,16 @@ function editProxy(p){
       if(valid()&&!match)await Promise.race([matched,Promise.all([probe(),probe()])]);
       if(valid()&&!match)feedback(`${done} 个中转均未通过 HTTPS 测试，未更换节点。${reason||""}`,"c-bad");
     }finally{
-      if(session===pxSession){busyButton(find,false);test.disabled=false;refresh.disabled=false}
+      if(session===pxSession){busyButton(find,false);native.disabled=false;test.disabled=false;refresh.disabled=false}
     }
   };
   test.onclick=async()=>{
     if(test.disabled)return;
     if(needsCore&&independent(select.value)){feedback("请先安装独立中转组件。","c-warn");return}
     invalidate();const current=revision;
-    busyButton(test,true);find.disabled=true;feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
+    busyButton(test,true);native.disabled=true;find.disabled=true;feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
     try{
-      const r=await api("/api/proxies/test-edit",draft());
+      resetLogs();const r=await tracedTest("/api/proxies/test-edit",draft(),"代理连接测试");
       if(session!==pxSession||current!==revision)return;
       if(!r.ok){feedback((verified&&verified===select.value?"中转单测通过，整条链路失败 · ":"")+(r.message||"测试失败"),"c-bad");return}
       const c=r.check;
@@ -1753,7 +1826,7 @@ function editProxy(p){
       token=r.testToken;save.disabled=false;
       pxExpiry=setTimeout(()=>{if(session===pxSession){invalidate();feedback("测试已过期，请重新测试。")}},300000);
     }catch{if(session===pxSession&&current===revision)feedback("测试失败，请重试。","c-bad")}
-    finally{if(session===pxSession){busyButton(test,false);find.disabled=false}}
+    finally{if(session===pxSession){busyButton(test,false);native.disabled=false;find.disabled=false}}
   };
   save.onclick=async()=>{
     if(!token||save.disabled)return;
