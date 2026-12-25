@@ -1299,7 +1299,7 @@ function renderEnvs(){
       <td><div class="path" title="${esc(e.path)}">${esc(e.pathShort||e.path)}</div><div class="tools">
         <button class="pcount${(e.forwards||[]).length?"":" none"}" data-a="ports" title="${(e.forwards||[]).length?e.forwards.map(f=>"localhost:"+f.host+(f.host!==f.env?" ← 环境 "+f.env:"")+(f.proc?"（"+f.proc+"）":"")).join("\n")+"\n":""}端口映射（像 VS Code 的「端口」）">${ICON.port}${(e.forwards||[]).length?`<b>${e.forwards.length}</b>`:""}</button>
         ${cloudBtn(e)}
-        <button class="ib bdgw" aria-label="打开环境浏览器" title="打开环境浏览器${e.tabs?"（"+e.tabs+" 个标签页，关掉窗口也保留，下次打开直接恢复）":""}" data-a="browser" ${run?"":"disabled"}>${ICON.globe}${e.tabs?`<b class="bdg">${e.tabs>99?"99+":e.tabs}</b>`:""}</button>
+        <button class="ib bdgw" aria-label="打开环境浏览器" title="打开环境浏览器 · ${e.browser==='chrome'?'Chrome':'Firefox'}${e.tabs?"（"+e.tabs+" 个标签页，关掉窗口也保留，下次打开直接恢复）":""}" data-a="browser" ${run?"":"disabled"}>${ICON.globe}${e.tabs?`<b class="bdg">${e.tabs>99?"99+":e.tabs}</b>`:""}</button>
         ${e.kind==="desktop"?"":klBtn(e)}
         ${e.kind==="browser"?"":`<button class="ib" title="终端里运行默认 agent（在环境后台「Agent」里安装和切换）" data-a="claude" ${run?"":"disabled"}>${ICON.term}</button>
         <button class="ib" title="VS Code / Cursor" data-a="vscode" ${run?"":"disabled"}>${ICON.code}</button>`}
@@ -1322,6 +1322,22 @@ function openExternal(url){
 // In web browsers reserve the popup synchronously before the first await.
 const pendingViews=new Map();
 function nativeViewer(){return !!window.webkit?.messageHandlers?.cboxopen}
+async function installChrome(n,ticket,child){
+  if(!confirm("当前环境尚未启用 Google Chrome。首次安装由 Mac 下载约 148 MiB，验证通过后会重启 "+n+"。请先保存未完成的工作。继续吗？"))return null;
+  const {job}=await api(`/api/envs/${n}/restart`,{});
+  if(!job)throw new Error("restart");
+  pollFast();showLog(job);
+  if(child)try{if(child.location.href==="about:blank")child.document.body.textContent="正在准备 Chrome，请在 easyCC 中查看进度…"}catch{}
+  while(pendingViews.get(n)===ticket&&!child?.closed){
+    await new Promise(resolve=>setTimeout(resolve,1000));
+    const j=await api("/api/jobs/"+job);
+    if(j.state==="running"||j.state==="queued")continue;
+    if(j.state!=="done")return {ok:false,message:j.state==="cancelled"?"已取消安装":"Chrome 准备失败，请查看任务日志"};
+    if(logJob===job)closeAll();
+    return api(`/api/envs/${n}/prepare-browser`,{});
+  }
+  return null;
+}
 async function openView(env,action,reserved){
   const n=env.name,browser=action==="browser",label=browser?"浏览器":"桌面";
   const native=nativeViewer(),prep=browser||(SYS.wsl&&env.kind==="dev"&&!native);
@@ -1350,6 +1366,12 @@ async function openView(env,action,reserved){
       try{r=await api(`/api/envs/${n}/prepare-${action}`,{})}
       catch{r={ok:false,message:"无法连接本机管理服务，请重新打开"+label}}
       if(pendingViews.get(n)!==ticket||child?.closed)return;
+      if(browser&&r.installChrome){
+        try{r=await installChrome(n,ticket,child)}
+        catch{r={ok:false,message:"无法确认安装结果，请查看任务日志"}}
+        if(!r){try{if(child?.location.href==="about:blank")child.close()}catch{}return}
+        if(pendingViews.get(n)!==ticket||child?.closed)return;
+      }
       if(!r.ok){if(!show(r.message))toast(r.message);return}
       if(r.message)toast(r.message);
       if(browser){
@@ -1471,7 +1493,8 @@ async function openEditor(env){
   $("eScreen").value=env&&env.screen?env.screen:"";if(env&&env.screen&&$("eScreen").value!==env.screen){$("eScreen").insertAdjacentHTML("beforeend",`<option>${esc(env.screen)}</option>`);$("eScreen").value=env.screen}$("eBrowser").value=env&&env.browser||"firefox";$("personaRow").style.display=env?"":"none";EDITING=env&&env.name;$("eCpus").value=env&&env.cpus?env.cpus:"";$("eMem").value=env&&env.memory?env.memory:"4G";
   const browser=$("eBrowser"),available=$("browserAvailability"),chrome=browser.querySelector('option[value="chrome"]');
   chrome.disabled=false;chrome.textContent="Google Chrome";
-  available.textContent="不同浏览器的登录数据各自独立";
+  const browserHint=()=>{available.textContent=SYS.runtime==="vm"&&browser.value==="chrome"?"首次使用 Chrome 需下载约 148 MiB，已有环境点地球图标可安装。":"不同浏览器的登录数据各自独立"};
+  browser.onchange=browserHint;browserHint();
   if(SYS.wsl)api("/api/windows/browsers",{env:editing||""}).then(state=>{
     if(editing!==(env?.name||null))return;
     if(state.chrome===false){

@@ -838,9 +838,16 @@ set -eu
 python3 -I -B -c "$1" "$2" || exit 25
 exec runuser -u dev -- env -i HOME=/home/dev USER=dev DISPLAY=:1 LANG=en_US.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin \
     bash -c 'source /usr/local/lib/cbox/browser.sh
-    exec flock -w 2 -E 21 -o /tmp/.easycc-browser-open.lock python3 -I -B -c "$1" "$(cbox_engine)"' _ "$3"
+    engine=$(cbox_engine)
+    test "$engine" = "$0" || exit 26
+    exec flock -w 2 -E 21 -o /tmp/.easycc-browser-open.lock python3 -I -B -c "$1" "$engine"' "$0" "$3"
 """
-    code, out = rt_exec(name, ["bash", "-c", script, "_", _PREPARE_VIEW, _BROWSER_VIEW, _FOCUS_BROWSER], timeout=30)
+    engine = configured_browser(name)
+    code, out = rt_exec(name, ["bash", "-c", script, engine, _PREPARE_VIEW, _BROWSER_VIEW, _FOCUS_BROWSER], timeout=30)
+    if code == 26:
+        if engine == "chrome" and runtime() == "vm":
+            return {"ok": False, "installChrome": True, "message": "当前环境尚未启用 Google Chrome"}
+        return {"ok": False, "message": "环境尚未切换到所选浏览器，请检查镜像并重启环境"}
     if not code:
         dims = re.fullmatch(r"([0-9]{1,3}) ([0-9]{1,2})", out)
         return {"ok": True, "panel": int(dims[1]) if dims else 0, "frame": int(dims[2]) if dims else 0}
@@ -1878,7 +1885,9 @@ def edit_env(name, b):
         msgs.append("CPU / 内存重启环境后生效")
     if running and changed_browser and not (net_changed or gps_changed):
         engine = new_conf["BROWSER"]
-        if IS_WSL and not FAKE:
+        if runtime() == "vm" and engine == "chrome" and rt_exec(name, ["test", "-x", "/usr/bin/google-chrome"], 8)[0]:
+            msgs.append("已选择 Chrome，点击地球图标安装并重启环境")
+        elif (IS_WSL or runtime() == "vm") and not FAKE:
             auto = new_conf.get("AUTOSTART_BROWSER", old.get("AUTOSTART_BROWSER", "1"))
             if _apply_windows_browser(name, engine, auto):
                 msgs.append("已设置 " + ("Chrome" if engine == "chrome" else "Firefox") +
@@ -1987,68 +1996,73 @@ def cancel_job(jid):
 
 
 def _base_download(job):
+    return _verified_download(job, _BASE_FILE, _BASE_SIZE, _BASE_SHA,
+                              ["https://easycc.betac.cn/releases/" + _BASE_FILE], "底包")
+
+
+def _verified_download(job, filename, size, digest, urls, label):
     import http.client
     import urllib.request
     from pathlib import Path
     folder = Path(BASE) / "_cache"
     folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / _BASE_FILE
+    dest = folder / filename
     part = dest.with_suffix(".part")
     if part.is_symlink() or dest.is_symlink():
-        raise ValueError("底包缓存路径异常，请检查 _cache 目录")
+        raise ValueError(label + "缓存路径异常，请检查 _cache 目录")
 
     def check_cancel():
         if job.get("cancelRequested"):
             raise _DownloadCancelled()
 
     def valid(path):
-        if not path.is_file() or path.stat().st_size != _BASE_SIZE:
+        if not path.is_file() or path.stat().st_size != size:
             return False
-        _emit(job, "正在校验底包 SHA-256…")
+        _emit(job, "正在校验" + label + " SHA-256…")
         h = hashlib.sha256()
         with path.open("rb") as f:
             for chunk in iter(lambda: f.read(1048576), b""):
                 check_cancel()
                 h.update(chunk)
-        return h.hexdigest() == _BASE_SHA
+        return h.hexdigest() == digest
 
     if valid(dest):
         return dest
     for attempt in range(3):
         check_cancel()
         offset = part.stat().st_size if part.exists() else 0
-        if offset > _BASE_SIZE:
+        if offset > size:
             part.unlink()
             offset = 0
-        if offset < _BASE_SIZE:
+        if offset < size:
             headers = {"Range": "bytes=%d-" % offset} if offset else {}
-            url = "https://easycc.betac.cn/releases/" + _BASE_FILE
-            _emit(job, "正在连接下载服务器，已缓存 %.1f / %.1f MiB" % (offset / 1048576, _BASE_SIZE / 1048576))
+            url = urls[attempt % len(urls)]
+            _emit(job, "正在下载" + label + "，已缓存 %.1f / %.1f MiB" % (offset / 1048576, size / 1048576))
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as response:
                     if response.status == 200:
                         offset = 0
-                    elif response.status != 206 or response.headers.get("Content-Range") != "bytes %d-%d/%d" % (offset, _BASE_SIZE-1, _BASE_SIZE):
+                    elif response.status != 206 or response.headers.get("Content-Range") != "bytes %d-%d/%d" % (offset, size-1, size):
                         raise ValueError("下载服务器返回的文件范围异常")
                     check_cancel()
                     got = offset
                     start = last = time.monotonic()
                     with part.open("ab" if offset else "wb") as out:
-                        while got < _BASE_SIZE:
+                        while got < size:
                             check_cancel()
-                            chunk = response.read1(min(262144, _BASE_SIZE - got))
+                            chunk = response.read1(min(262144, size - got))
                             check_cancel()
                             if not chunk:
                                 raise ConnectionError("下载中断")
                             out.write(chunk)
                             got += len(chunk)
                             now = time.monotonic()
-                            if now - last >= 1 or got == _BASE_SIZE or "progress" not in job:
+                            if now - last >= 1 or got == size or "progress" not in job:
                                 last = now
                                 speed = (got - offset) / max(now - start, .01) / 1048576
-                                job["progress"] = int(got * 100 / _BASE_SIZE)
-                                _emit(job, "下载底包 %d%% · %.1f / %.1f MiB · %.2f MiB/s" %
-                                      (job["progress"], got / 1048576, _BASE_SIZE / 1048576, speed))
+                                job["progress"] = int(got * 100 / size)
+                                _emit(job, "下载" + label + " %d%% · %.1f / %.1f MiB · %.2f MiB/s" %
+                                      (job["progress"], got / 1048576, size / 1048576, speed))
             except (OSError, http.client.HTTPException) as exc:
                 check_cancel()
                 if attempt == 2 or isinstance(exc, OSError) and exc.errno == 28:
@@ -2060,8 +2074,125 @@ def _base_download(job):
             part.replace(dest)
             return dest
         part.unlink(missing_ok=True)
-        _emit(job, "底包校验失败，已清除损坏的缓存")
-    raise ValueError("环境底包完整性校验失败，未导入")
+        _emit(job, label + "校验失败，已清除损坏的缓存")
+    raise ValueError(label + "完整性校验失败，未导入")
+
+
+# Pinned packages for the Ubuntu amd64 guest. Only the host downloads them.
+_UBUNTU_POOLS = ("https://mirrors.aliyun.com/ubuntu/pool/main/", "https://archive.ubuntu.com/ubuntu/pool/main/")
+_CHROME_PACKAGES = (
+    ("chrome.deb", 151773312, "41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84",
+     ["https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.112-1_amd64.deb"]),
+    ("libnspr4.deb", 117398, "e579e72d091f6c7a13f5a756c31065b15aae5b81840d61b069355aa2283c07b4",
+     [pool + "n/nspr/libnspr4_4.35-1.1build1_amd64.deb" for pool in _UBUNTU_POOLS]),
+    ("libnss3.deb", 1444912, "e11fdf8c09a068d0f0c3fd90ed971253dfed7227cc20d3d487fd615d4771f1bb",
+     [pool + "n/nss/libnss3_3.98-1ubuntu0.3_amd64.deb" for pool in _UBUNTU_POOLS]),
+    ("fonts-liberation.deb", 1603290, "065c2ab1abc9108b17d401016dc594b79750904390f095845c93bb06e1153acc",
+     [pool + "f/fonts-liberation/fonts-liberation_2.1.5-3_all.deb" for pool in _UBUNTU_POOLS]),
+)
+_CHROME_PROFILE = ("chrome-seccomp-v1.json", 13599, "d687c13513cf7a20f89413cc4b07bd7450be76fbf9c17de55e1b43bbf8d9dfec",
+                   ["https://easycc.betac.cn/releases/hot/chrome-seccomp-v1.json"])
+_CHROME_IMAGE = "easycc:chrome-amd64"
+
+
+def configured_browser(name):
+    conf = read_env(os.path.join(inst_dir(name), "conf", "config.env"))
+    return "chrome" if conf.get("BROWSER") == "chrome" else "firefox"
+
+
+def _chrome_layer(job, docker, packages, policy):
+    # Build without a network or user mounts. Verify the bytes again inside
+    # the throwaway container, before any package maintainer script runs.
+    checks = "\n".join(f"{sha}  {file}" for file, _, sha, _ in _CHROME_PACKAGES)
+    install = """set -eu
+cd /tmp
+printf '%s\\n' "$1" | sha256sum -c -
+export DEBIAN_FRONTEND=noninteractive
+echo repo_add_once=false >/etc/default/google-chrome
+dpkg -i libnspr4.deb libnss3.deb fonts-liberation.deb chrome.deb
+update-alternatives --set x-www-browser /usr/bin/firefox
+rm -f chrome.deb libnspr4.deb libnss3.deb fonts-liberation.deb
+google-chrome --version
+"""
+    name = "easycc-install-" + uuid.uuid4().hex
+    def run(*args, timeout=120):
+        result = subprocess.run([docker, *args], capture_output=True, text=True, timeout=timeout)
+        if result.returncode:
+            raise RuntimeError("Chrome 离线安装失败（%s）：%s" % (args[0], (result.stderr or result.stdout).strip()[-400:]))
+        return result.stdout.strip()
+
+    _emit(job, "校验完成，正在独立镜像中离线安装 Google Chrome…")
+    try:
+        run("create", "--name", name, "--network", "none", "--platform", "linux/amd64",
+            "--pull=never", "--entrypoint", "/bin/bash", "easycc:latest", "-c", install, "_", checks)
+        for path in packages:
+            run("cp", str(path), name + ":/tmp/" + path.name)
+        run("start", "-a", name, timeout=240)
+        if run("inspect", "--format", "{{.State.ExitCode}}", name) != "0":
+            raise RuntimeError("Chrome 安装失败，原有环境未重启")
+        image = run("commit", "--change", 'ENTRYPOINT ["/usr/local/sbin/cbox-init"]', "--change", "CMD []", name)
+    finally:
+        subprocess.run([docker, "rm", "-f", name], capture_output=True, timeout=30)
+    _emit(job, "正在验证 Chrome 沙箱和离线页面…")
+    probe = """cd /tmp; export HOME=/tmp; ulimit -c 0
+timeout 40 google-chrome --headless --no-first-run --no-default-browser-check --user-data-dir=/tmp/test \
+  --dump-dom 'data:text/html,<h1>Chrome OK</h1>' 2>test.log | grep -F '<h1>Chrome OK</h1>'"""
+    try:
+        run("run", "--rm", "--network", "none", "--user", "dev", "--security-opt", "seccomp=" + str(policy),
+            "--platform", "linux/amd64", "--entrypoint", "/bin/bash", image, "-o", "pipefail", "-c", probe)
+        run("tag", image, _CHROME_IMAGE)
+    except Exception:
+        subprocess.run([docker, "image", "rm", image], capture_output=True, timeout=30)
+        raise
+    _emit(job, "Google Chrome 离线启动验证通过")
+
+
+def ensure_vm_chrome(job):
+    """Prepare the optional Chrome image before the CLI replaces the running guest."""
+    from pathlib import Path
+    name = job["env"]
+    if configured_browser(name) != "chrome":
+        return
+    docker = rt_bin("vm")
+    profile = Path(BASE) / "_chrome" / (name + ".json")
+    inspect = subprocess.run([docker, "image", "inspect", _CHROME_IMAGE], capture_output=True, timeout=20)
+    if inspect.returncode == 0 and profile.is_file():
+        return
+    if inspect.returncode:
+        if b"no such" not in inspect.stderr.lower():
+            raise RuntimeError("无法检查 Chrome 镜像，未重启环境")
+        # docker import assigns a new image ID on each machine. The layer
+        # digest of the uncompressed release archive is stable across imports.
+        base = subprocess.check_output([docker, "image", "inspect", "--format",
+                                       "{{.Architecture}} {{.RootFS.Layers}}", "easycc:latest"],
+                                       text=True, timeout=20).strip()
+        if base != "amd64 [sha256:60ab113891fd9625c2b87987e531b318df88592c0c26a84bee2f7122445e61f1]":
+            raise RuntimeError("自动安装 Chrome 仅适用于官方 amd64 底包，请检查自定义镜像")
+    _emit(job, "▸ 正在准备 Google Chrome，环境文件和浏览器数据将保留")
+    with _jobs_lock:
+        job["downloading"] = True
+    try:
+        policy = _verified_download(job, *_CHROME_PROFILE, " Chrome 沙箱配置")
+        packages = []
+        if inspect.returncode:
+            for item in _CHROME_PACKAGES:
+                packages.append(_verified_download(job, *item, " " + item[0]))
+    finally:
+        with _jobs_lock:
+            job["downloading"] = False
+            job.pop("progress", None)
+    if job.get("cancelRequested"):
+        raise _DownloadCancelled()
+    if inspect.returncode:
+        _chrome_layer(job, docker, packages, policy)
+    if not profile.exists():
+        profile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data = policy.read_bytes()
+        if hashlib.sha256(data).hexdigest() != _CHROME_PROFILE[2]:
+            raise RuntimeError("Chrome 沙箱配置校验失败")
+        with tempfile.NamedTemporaryFile(dir=profile.parent, delete=False) as f:
+            f.write(data)
+        os.replace(f.name, profile)
 
 
 def _download_for_import(job):
@@ -2139,6 +2270,8 @@ def _run_job(job):
             if not ready or job["kind"] == "build":
                 job["code"] = 0 if ready else 1
                 return
+            if heavy:
+                ensure_vm_chrome(job)
         if job["kind"] == "open-url":
             if ("easycc-" + job["env"]) not in running_names()[0]:
                 _emit(job, "▸ 环境没在运行，先启动")
@@ -2153,7 +2286,11 @@ def _run_job(job):
                 refresh_exit(job["env"])
                 time.sleep(3)   # 等桌面和浏览器起来
             _emit(job, "▸ 在环境浏览器中打开 %s" % job["arg"])
-            code, out = rt_exec(job["env"], ["/usr/local/bin/cbox-browser", job["arg"]], 30)
+            code, out = rt_exec(job["env"], ["bash", "-c",
+                'source /usr/local/lib/cbox/browser.sh; test "$(cbox_engine)" = "$0" || exit 26; '
+                'exec /usr/local/bin/cbox-browser "$1"', configured_browser(job["env"]), job["arg"]], 30)
+            if code == 26:
+                out = "尚未启用所选浏览器，请先点击环境的地球图标完成切换"
             if out:
                 _emit(job, out)
             job["code"] = code
