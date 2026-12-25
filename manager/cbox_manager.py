@@ -6,9 +6,11 @@
   manager.json                                客户端设置
 启动、停止、建镜像等耗时操作调用 easycc 命令，放进任务队列，界面轮询进度。
 CBOX_MANAGER_FAKE=1 时不碰容器运行时（演示 / 测试界面用）。"""
+import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import platform
@@ -619,6 +621,7 @@ def env_info(name, running=None):
         "relayId": prof.get("relayId", ""),
         "relay": re.sub(r"(//[^:/@]*:)[^@]*@", r"\1***@", conf.get("RELAY_URL", "")),
         "cloud": {"name": prof.get("cloudName", ""), "version": prof.get("cloudVersion", 0), "syncedAt": prof.get("cloudSyncedAt", 0)},
+        "lan": lan_read(name),
         "forwardLocalhost": conf.get("FORWARD_LOCALHOST", "0") == "1",
         "udp": conf.get("SOCKS_UDP") == "1", "hostAccess": False, "hostSsh": False,
         "forwards": [p for p in forwarded_ports(name, running) if p.get("host")] if running else [],
@@ -898,6 +901,479 @@ def screen_sharing(name):
     return {"ok": True, "password": conf["VNC_PASSWORD"]}
 
 
+# LAN permissions live on the host. They are never part of an exported
+# workspace, guest config, proxy subscription or clone.
+_LAN_NETS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+_LAN_VIRTUAL = ipaddress.IPv4Network("192.168.127.0/24")
+_lan_status = {}
+_lan_tasks = {}
+
+
+def _lan_ip(value):
+    try:
+        ip = ipaddress.IPv4Address(str(value))
+        return str(ip) if any(ip in net for net in _LAN_NETS) and ip not in _LAN_VIRTUAL else ""
+    except ValueError:
+        return ""
+
+
+def lan_policy(data):
+    if not isinstance(data, dict):
+        raise ValueError("局域网设置无效")
+    ips = data.get("ips", [])
+    if isinstance(ips, str):
+        ips = re.split(r"[，,、;；\s]+", ips.strip())
+    if not isinstance(ips, list) or any(not isinstance(ip, str) for ip in ips):
+        raise ValueError("请填写内网 IPv4 地址")
+    peers = list(dict.fromkeys(ip.strip() for ip in ips if ip.strip()))
+    if len(peers) > 64:
+        raise ValueError("每个环境最多允许 64 个内网 IP")
+    if any(not _lan_ip(ip) for ip in peers):
+        raise ValueError("只允许填写单个私有 IPv4 地址，不支持公网、网段、域名或虚拟网卡地址")
+    inbound = data.get("inbound") is True
+    outbound = data.get("outbound") is True
+    if (inbound or outbound) and not peers:
+        raise ValueError("开启局域网访问前，请先填写设备 IP 白名单")
+    return {"inbound": inbound, "outbound": outbound, "ips": peers}
+
+
+def lan_read(name):
+    try:
+        return lan_policy(read_json(os.path.join(inst_dir(name), "lan.json"), {}))
+    except ValueError:
+        return lan_policy({})
+
+
+def lan_save(name, policy):
+    value = lan_policy(policy)
+    if value == lan_read(name):
+        return
+    write_json(os.path.join(inst_dir(name), "lan.json"), value)
+    _stop_lan(name)
+
+
+def _stop_lan(name):
+    # Revoke running connections without waiting for Docker's status poll.
+    task = _lan_tasks.pop(name, None)
+    if task and not task.done():
+        try:
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass
+
+
+# An ephemeral guest worker only handles explicit private IPv4 destinations.
+# The local control pipe carries connection IDs, never data or proxy credentials.
+# The host rechecks each destination before connecting. All traffic uses the
+# existing authenticated guest service tunnel. No changes to the default route.
+_LAN_GUEST = r"""
+import asyncio, fcntl, json, os, secrets, socket, struct, subprocess, sys
+from pathlib import Path
+run = Path('/run/cbox')
+peers = set(sys.argv[1:])
+pending = {}
+chain = 'ECC_LAN_TCP'
+lock = open('/run/cbox/lan.lock', 'a')
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+def ipt(*args, check=True):
+    return subprocess.run(['iptables','-w','2','-t','nat',*args], check=check,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+
+jump = ['OUTPUT','-p','tcp','-m','owner','--uid-owner','dev','-j',chain]
+def cleanup():
+    if not peers: return
+    ipt('-D',*jump,check=False)
+    ipt('-F',chain,check=False)
+    ipt('-X',chain,check=False)
+
+def ready(check_firewall=False):
+    try:
+        return ((run/'state').read_text().strip() == 'running' and not (run/'paused').exists()
+                and json.loads((run/'gate.json').read_text()).get('open') is True
+                and (not check_firewall or subprocess.check_output(
+                    ['iptables','-w','1','-S','CBOX_GATE'],timeout=2).strip() == b'-N CBOX_GATE'))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+async def copy(r,w):
+    try:
+        while True:
+            b = await r.read(65536)
+            if not b: break
+            w.write(b)
+            await w.drain()
+    finally:
+        w.close()
+
+async def handle(r,w):
+    try:
+        if not ready(): return
+        raw = w.get_extra_info('socket').getsockopt(socket.SOL_IP, 80, 16)  # SO_ORIGINAL_DST
+        ip, port = socket.inet_ntoa(raw[4:8]), struct.unpack('!H',raw[2:4])[0]
+        if ip == '127.0.0.1':
+            key = (await asyncio.wait_for(r.readexactly(32), 5)).decode('ascii')
+            waiter = pending.pop(key,None)
+            if waiter is None or waiter.done(): return
+            waiter.set_result((r,w))
+            w = None
+        elif ip in peers and port != 53 and len(pending) < 64:
+            key = secrets.token_hex(16)
+            waiter = pending[key] = asyncio.get_running_loop().create_future()
+            try:
+                print('OPEN',key,ip,port,flush=True)
+                other, dest = await asyncio.wait_for(waiter, 10)
+                await asyncio.gather(copy(r,dest), copy(other,w))
+            finally:
+                pending.pop(key,None)
+    except (OSError,ValueError,asyncio.IncompleteReadError,asyncio.TimeoutError):
+        pass
+    finally:
+        if w is not None: w.close()
+
+async def main():
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop.add_reader(0, stop.set)
+    server = None
+    try:
+        cleanup()
+        while not stop.is_set():
+            if not ready(True):
+                if server is not None: return
+                print('PAUSED',flush=True)
+            else:
+                if server is None:
+                    server = await asyncio.start_server(handle,'127.0.0.1',0)
+                    port = str(server.sockets[0].getsockname()[1])
+                    if peers:
+                        ipt('-N',chain)
+                        for ip in peers:
+                            ipt('-A',chain,'-p','tcp','-d',ip,'!','--dport','53','-j','REDIRECT','--to-ports',port)
+                        ipt('-A',*jump)
+                print('READY',port,flush=True)
+            try: await asyncio.wait_for(stop.wait(),1)
+            except asyncio.TimeoutError: pass
+    finally:
+        if server: server.close()
+        cleanup()
+asyncio.run(main())
+"""
+
+
+def _lan_tunnel_path(name):
+    if runtime() == "vm":
+        return os.path.join(VM_DIR, hashlib.sha256(name.encode()).hexdigest()[:16] + "-tunnel")
+    if IS_WSL:
+        return "/run/easycc/" + name + "/tunnel.sock"
+    return os.path.join(inst_dir(name), "sock", "tunnel.sock")
+
+
+async def _lan_tunnel(path, token, port):
+    r, w = await asyncio.wait_for(asyncio.open_unix_connection(path), 4)
+    try:
+        w.write(("%s CONNECT %d\n" % (token, port)).encode())
+        await w.drain()
+        if await asyncio.wait_for(r.readline(), 5) != b"OK\n":
+            raise ConnectionError()
+        return r, w
+    except BaseException:
+        w.close()
+        raise
+
+
+async def _lan_pipe(r, w):
+    try:
+        while True:
+            data = await r.read(65536)
+            if not data:
+                return
+            w.write(data)
+            await w.drain()
+    finally:
+        w.close()
+
+
+# WSL's NAT address is usually unreachable from the physical LAN. Bind only
+# specific Windows LAN addresses and pass approved clients to a private, mutual
+# handshake on WSL localhost. Do not add Windows firewall or portproxy rules.
+_LAN_PS = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+_LAN_WIN_LISTEN = r"""
+$ErrorActionPreference = 'Stop'
+$inputPipe = [IO.StreamReader]::new([Console]::OpenStandardInput())
+$cfg = $inputPipe.ReadLine() | ConvertFrom-Json
+$stop = $inputPipe.ReadLineAsync()
+$listeners = @()
+$streams = [Collections.ArrayList]::new()
+$failed = 0
+foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+  if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -notin @('Wireless80211','Ethernet') -or
+      $nic.Description -match 'Hyper-V|Virtual|VPN|Tunnel|TAP|WireGuard|Loopback') { continue }
+  foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+    $ip = $ua.Address.ToString()
+    if ($ip -notmatch '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)' -or $ip -match '^192\.168\.127\.') { continue }
+    foreach ($mapping in $cfg.ports) {
+      try {
+        $s = [Net.Sockets.TcpListener]::new($ua.Address,[int]$mapping.hostPort)
+        $s.Start(32)
+        $listeners += @{socket=$s;port=$mapping.port;address=($ip + ':' + $mapping.hostPort)}
+      } catch { $failed++ }
+    }
+  }
+}
+$bound = @($listeners | ForEach-Object { @{port=$_.port;address=$_.address} })
+[Console]::WriteLine((@{bound=$bound;failed=$failed} | ConvertTo-Json -Compress -Depth 4))
+while (!$stop.IsCompleted) {
+  foreach ($entry in $listeners) {
+    if (!$entry.socket.Pending()) { continue }
+    $client = $entry.socket.AcceptTcpClient()
+    $peer = $client.Client.RemoteEndPoint.Address.ToString()
+    if ($peer -notin $cfg.ips -or $streams.Count -ge 64) { $client.Dispose();continue }
+    $local = [Net.Sockets.TcpClient]::new()
+    try {
+      if (!$local.ConnectAsync('127.0.0.1',[int]$cfg.callback).Wait(2000)) { throw 'timeout' }
+      $back = $local.GetStream()
+      $back.ReadTimeout = 2000
+      $reader = [IO.StreamReader]::new($back)
+      if ($reader.ReadLine() -cne $cfg.challenge) { throw 'not easyCC' }
+      $head = [Text.Encoding]::ASCII.GetBytes($cfg.secret + ' ' + $peer + ' ' + $entry.port + [char]10)
+      $back.Write($head,0,$head.Length)
+      $front = $client.GetStream()
+      [void]$streams.Add(@{a=$client;b=$local;rx=$back.CopyToAsync($front);tx=$front.CopyToAsync($back)})
+    } catch { $client.Dispose();$local.Dispose() }
+  }
+  for ($i=$streams.Count-1;$i -ge 0;$i--) {
+    $pair=$streams[$i]
+    if ($pair.rx.IsCompleted -or $pair.tx.IsCompleted) {
+      $pair.a.Dispose();$pair.b.Dispose();$streams.RemoveAt($i)
+    }
+  }
+  [Threading.Thread]::Sleep(25)
+}
+"""
+
+
+class LanSession:
+    def __init__(self, name, policy, token, ports, addresses):
+        self.name, self.policy, self.token = name, policy, token
+        self.path = _lan_tunnel_path(name)
+        self.ports, self.addresses = ports, addresses
+        self.tasks, self.servers = set(), []
+        self.windows = None
+        self.ready = False
+        self.state = {"message": "正在检查联网状态", "addresses": {}}
+
+    def allowed(self, ip, direction):
+        return self.ready and self.policy[direction] and ip in self.policy["ips"] and bool(_lan_ip(ip))
+
+    def incoming(self, r, w, port):
+        peer = w.get_extra_info("peername")
+        if not peer or not self.allowed(peer[0], "inbound") or port not in self.ports or port in INTERNAL_PORTS or len(self.tasks) >= 64:
+            w.close()
+            return
+        self.spawn(self.bridge(port, r, w))
+
+    def spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def bridge(self, port, r=None, w=None, dest=None):
+        guest = None
+        try:
+            if dest:
+                key, ip, target = dest
+                if not self.allowed(ip, "outbound") or not 0 < target <= 65535 or target == 53:
+                    return
+                r, w = await asyncio.wait_for(asyncio.open_connection(ip, target, family=socket.AF_INET), 5)
+            source, guest = await _lan_tunnel(self.path, self.token, port)
+            if dest:
+                guest.write(key.encode("ascii"))
+                await guest.drain()
+            await asyncio.gather(_lan_pipe(r, guest), _lan_pipe(source, w))
+        except (OSError, asyncio.TimeoutError, ValueError):
+            pass
+        finally:
+            if guest:
+                guest.close()
+            if w:
+                w.close()
+
+    async def listen_windows(self):
+        challenge, secret = secrets.token_hex(24), secrets.token_hex(24)
+
+        async def verify(r, w):
+            try:
+                w.write((challenge + "\n").encode())
+                await w.drain()
+                proof, peer, dest = (await asyncio.wait_for(r.readline(), 3)).decode("ascii").split()
+                port = int(dest)
+                if (hmac.compare_digest(proof, secret) and self.allowed(peer, "inbound")
+                        and port in self.ports and port not in INTERNAL_PORTS):
+                    await self.bridge(port, r, w)
+            except (OSError, ValueError, asyncio.TimeoutError):
+                pass
+            finally:
+                w.close()
+
+        def accept(r, w):
+            if self.ready and len(self.tasks) < 64:
+                self.spawn(verify(r, w))
+            else:
+                w.close()
+
+        server = await asyncio.start_server(accept, "127.0.0.1", 0, limit=512)
+        self.servers.append(server)
+        config = {"challenge": challenge, "secret": secret, "callback": server.sockets[0].getsockname()[1],
+                  "ips": self.policy["ips"], "ports": [{"port": k, "hostPort": v} for k,v in self.ports.items()]}
+        self.windows = await asyncio.create_subprocess_exec(
+            _LAN_PS, "-NoProfile", "-NonInteractive", "-Command", _LAN_WIN_LISTEN,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.windows.stdin.write(json.dumps(config).encode() + b"\n")
+        await self.windows.stdin.drain()
+        result = json.loads(await asyncio.wait_for(self.windows.stdout.readline(), 10))
+        urls = {}
+        for item in result["bound"]:
+            urls.setdefault(str(item["port"]), []).append(item["address"])
+        msg = "白名单已生效" if urls else "未找到可监听的 Windows 局域网网卡"
+        if result["failed"]:
+            msg = "部分 Windows 端口无法监听，请检查端口占用"
+        self.state.update(message=msg, addresses=urls)
+
+    async def listen(self):
+        if IS_WSL and self.ports and self.policy["inbound"]:
+            try:
+                await self.listen_windows()
+            except (OSError, ValueError, asyncio.TimeoutError):
+                self.state.update(message="Windows 局域网监听未启动，请检查 WSL 本机端口转发")
+            return
+        urls, failures = {}, []
+        if self.policy["inbound"]:
+            for port, host in self.ports.items():
+                for ip in self.addresses:
+                    if not _lan_ip(ip):
+                        continue
+                    try:
+                        server = await asyncio.start_server(lambda r,w,p=port: self.incoming(r,w,p), ip, host, family=socket.AF_INET)
+                    except OSError:
+                        failures.append("%s:%d" % (ip, host))
+                    else:
+                        self.servers.append(server)
+                        urls.setdefault(str(port), []).append("%s:%d" % (ip, host))
+        msg = "白名单已生效"
+        if self.policy["inbound"]:
+            if not self.ports:
+                msg = "请在「端口」中手动添加要共享的服务"
+            elif not self.addresses:
+                msg = "未找到可绑定的内网 IPv4 地址"
+            elif failures:
+                msg = "无法监听 " + "、".join(failures)
+        self.state.update(message=msg, addresses=urls)
+
+    async def run(self):
+        peers = self.policy["ips"] if self.policy["outbound"] else []
+        proc = await asyncio.create_subprocess_exec(rt_bin(), "exec", "-i", "easycc-" + self.name,
+            "python3", "-I", "-B", "-c", _LAN_GUEST, *peers, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            while True:
+                line = (await asyncio.wait_for(proc.stdout.readline(), 8)).decode("ascii").strip()
+                if line == "PAUSED" and not self.ready:
+                    self.state.update(message="联网检查未通过，局域网已暂停")
+                elif re.fullmatch(r"READY [0-9]{1,5}", line):
+                    if self.windows and self.windows.returncode is not None:
+                        self.state.update(message="Windows 局域网监听已退出，请检查 WSL 互操作", addresses={})
+                    if not self.ready:
+                        control = int(line.split()[1])
+                        self.ready = True
+                        await self.listen()
+                elif self.ready and re.fullmatch(r"OPEN [0-9a-f]{32} [0-9.]{7,15} [0-9]{1,5}", line):
+                    _, key, ip, port = line.split()
+                    if len(self.tasks) < 64:
+                        self.spawn(self.bridge(control, dest=(key, ip, int(port))))
+                else:
+                    return
+        finally:
+            self.ready = False
+            for server in self.servers:
+                server.close()
+            for task in list(self.tasks):
+                task.cancel()
+            self.state.update(message="局域网已暂停，等待重新连接", addresses={})
+            proc.stdin.close()
+            if self.windows:
+                self.windows.stdin.close()
+                if self.windows.returncode is None:
+                    try:
+                        await asyncio.wait_for(self.windows.wait(), 2)
+                    except asyncio.TimeoutError:
+                        self.windows.kill()
+                        await self.windows.wait()
+            try:
+                await asyncio.wait_for(proc.wait(), 4)
+            except asyncio.TimeoutError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+
+def _lan_settings(name):
+    policy = lan_read(name)
+    if not (policy["inbound"] or policy["outbound"]):
+        return None
+    conf = read_env(os.path.join(inst_dir(name), "conf", "config.env"))
+    if conf.get("PROXY_URL", "offline") in ("offline", "") or not conf.get("ADMIN_TOKEN"):
+        return None
+    manual = parse_forward_list(conf.get("FORWARD_PORTS", "")) if policy["inbound"] else {}
+    ports = {p: h for p, h in manual.items() if p not in INTERNAL_PORTS and h not in INTERNAL_PORTS}
+    return policy, conf["ADMIN_TOKEN"], ports
+
+
+async def _lan_loop():
+    sessions = {}
+    addresses, next_check = (), 0
+    try:
+        while not updates.RELOADING:
+            try:
+                configs = {n: _lan_settings(n) for n in env_names() if NAME_RE.fullmatch(n)}
+                configs = {n: c for n,c in configs.items() if c}
+                if configs:
+                    running, err = await asyncio.to_thread(running_names)
+                    configs = {n: c for n, c in configs.items() if not err and "easycc-" + n in running
+                               and (active_job(n) or {}).get("kind") not in ("stop", "sleep", "restart", "rm")}
+                if not IS_WSL and any(c[2] for c in configs.values()) and time.monotonic() >= next_check:
+                    ips = await asyncio.to_thread(lan_ips)
+                    addresses = tuple(sorted({_lan_ip(row["ip"]) for row in ips
+                                              if not row["iface"].startswith("bridge")} - {""}))
+                    next_check = time.monotonic() + 5
+            except (OSError, ValueError, subprocess.SubprocessError):
+                configs = {}
+            for name, (spec, task) in list(sessions.items()):
+                if task.done() or name not in configs or spec != (*configs[name], addresses if configs[name][2] else ()):
+                    if _lan_tasks.get(name) is task:
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    del sessions[name]
+                    _lan_tasks.pop(name, None)
+                    _lan_status.pop(name, None)
+            for name, config in configs.items():
+                if name not in sessions:
+                    if config != _lan_settings(name):
+                        continue
+                    spec = (*config, addresses if config[2] else ())
+                    session = LanSession(name, *spec)
+                    _lan_status[name] = session.state
+                    _lan_tasks[name] = asyncio.create_task(session.run())
+                    sessions[name] = spec, _lan_tasks[name]
+            await asyncio.sleep(1)
+    finally:
+        for _, task in sessions.values():
+            task.cancel()
+        await asyncio.gather(*(t for _, t in sessions.values()), return_exceptions=True)
+        _lan_tasks.clear()
+        _lan_status.clear()
+
+
 def ports_info(name):
     """「端口」面板：已转发的（含没服务在监听的）+ 环境里检测到但没转发的"""
     d = inst_dir(name)
@@ -916,6 +1392,7 @@ def ports_info(name):
     return {"running": running, "auto": conf.get("FORWARD_LOCALHOST", "0") == "1", "ok": st.get("ok", False), "error": st.get("error", ""),
             "ports": st.get("ports") or [{"env": ep, "host": None, "wantHost": hp, "proc": "", "listening": False, "manual": True}
                                          for ep, hp in sorted(manual.items())],
+            "lan": lan_read(name), "lanStatus": _lan_status.get(name, {}),
             "detected": st.get("detected", [])}
 
 
@@ -941,6 +1418,8 @@ def ports_change(name, b):
     else:
         return {"ok": False, "message": "未知操作"}
     update_env(conf_path, {"FORWARD_PORTS": ",".join(("%d" % e) if h == e else ("%d:%d" % (e, h)) for e, h in sorted(manual.items()))})
+    if lan_read(name)["inbound"]:
+        _stop_lan(name)
     return {"ok": True, "message": msg}
 
 
@@ -1777,6 +2256,11 @@ def create_env(b):
     if b.get("offline") is True:
         b = dict(b, proxyId="", relay="", udp=False)
     b = dict(b, screen=b.get("screen") or hw["screen"], cpus=b.get("cpus") or hw["cpus"])
+    if "lan" in b:
+        try:
+            lan_policy(b["lan"])
+        except ValueError as exc:
+            return {"ok": False, "field": "lan", "message": str(exc)}
     errs, px = validate_env_body(b, True)
     if errs:
         return {"ok": False, "message": "；".join(errs)}
@@ -1807,6 +2291,8 @@ def create_env(b):
                {"VIRTUAL_GPS": "1" if b.get("virtualGPS") is True else "0",
                 "HOME_DESKTOP": "1" if kind == "desktop" else "0", "RELAY_URL": relay, "SOCKS_UDP": "1" if b.get("udp") else "0", "EXIT_RULE": b.get("exitRule", "country"),
                 "FORWARD_LOCALHOST": "1" if b.get("forwardLocalhost") else "0"})
+    if "lan" in b:
+        lan_save(name, b["lan"])
     save_profile(name, {"kind": kind, "group": b.get("group", "").strip(), "note": b.get("note", "").strip(), "proxyId": b.get("proxyId", ""), "relayId": b.get("relayId", ""),
                         "createdAt": int(time.time())})
     if b.get("openUrl"):
@@ -1821,6 +2307,11 @@ def edit_env(name, b):
         return {"ok": False, "message": "环境不存在"}
     if b.get("offline") is True:
         b = dict(b, proxyId="", relay="", udp=False)
+    if "lan" in b:
+        try:
+            lan_policy(b["lan"])
+        except ValueError as exc:
+            return {"ok": False, "field": "lan", "message": str(exc)}
     errs, px = validate_env_body(b, False)
     if errs:
         return {"ok": False, "message": "；".join(errs)}
@@ -1863,6 +2354,8 @@ def edit_env(name, b):
     if ("easycc-" + name) in running_names()[0]:
         new_conf["PROJECT"] = env_info(name, True)["project"]
     update_env(conf_path, new_conf)
+    if "lan" in b:
+        lan_save(name, b["lan"])
     meta_up = {k: str(b[f]) for k, f in (("CPUS", "cpus"), ("MEMORY", "memory")) if str(b.get(f, "")).strip()}
     if meta_up:
         update_env(os.path.join(d, "meta.env"), meta_up, 0o644)
@@ -2235,6 +2728,8 @@ def _run_job(job):
             if job.get("state") == "cancelled":
                 return
             job["state"] = "running"
+        if not FAKE and job["kind"] in ("stop", "sleep", "restart", "rm"):
+            _stop_lan(job["env"])
         if job["kind"] == "runtime-setup":
             job["code"] = _setup_runtime(job)
             return
@@ -4417,6 +4912,8 @@ def main():
         threading.Thread(target=_cloud_loop, daemon=True).start()
     if _subs():
         threading.Thread(target=sub_server_port, daemon=True).start()   # 手机上的订阅要能随时更新
+    if not FAKE:
+        threading.Thread(target=lambda: asyncio.run(_lan_loop()), daemon=True, name="easycc-lan").start()
     threading.Thread(target=_kl_loop, daemon=True).start()
     threading.Thread(target=_elastic_loop, daemon=True).start()
     if "--no-open" not in sys.argv:

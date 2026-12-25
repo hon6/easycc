@@ -655,6 +655,13 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
 #rtLog{margin:8px 0 0;height:auto;max-height:124px;overflow-wrap:anywhere;user-select:text}
 #rtNext{min-width:116px}
 @media(max-width:500px){#mRuntime .dbody{padding:14px}#rtRail span{font-size:12px;gap:4px}#mRuntime .df{flex-wrap:wrap}}
+
+.lan-box{border:1px solid var(--line2);border-radius:var(--r-md);padding:var(--sp-3);margin-bottom:var(--sp-3)}
+.lan-box .row{justify-content:space-between;gap:var(--sp-2);margin-bottom:var(--sp-2)}
+.lan-box .help,#pLan{font-size:var(--body-size);line-height:1.5;color:var(--mute)}
+.lan-box .f{margin-bottom:0}
+#eLanIPs{resize:vertical;min-height:66px;line-height:1.5;white-space:pre-wrap}
+#pLan{margin-bottom:var(--sp-2);overflow-wrap:anywhere}
 </style>
 <script src="/qrcode.js"></script>
 <script>if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.cboxlog)document.documentElement.classList.add('native')</script>
@@ -833,6 +840,14 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
         <div class="help">容器能看到、能在环境后台里切换的范围。上一级是主目录时只挂项目本身</div></div>
     </div>
     <div class="dsec" id="s-net">
+      <div class="lan-box">
+        <div class="row"><b>局域网访问</b><span class="tag" id="eLanStatus"></span></div>
+        <div class="row"><span>允许环境访问内网设备<br><span class="help">仅直连白名单 IP 的 TCP 服务，DNS 仍走原网关。</span></span><label class="switch"><input type="checkbox" id="eLanOut" aria-label="允许环境访问内网设备"><i></i></label></div>
+        <div class="row"><span>允许内网设备访问环境<br><span class="help">仅共享手动映射的服务端口，地址见「端口」。</span></span><label class="switch"><input type="checkbox" id="eLanIn" aria-label="允许内网设备访问环境"><i></i></label></div>
+        <div class="f"><label for="eLanIPs">内网 IP 白名单 · 两个方向共用</label>
+          <textarea class="in mono" id="eLanIPs" rows="2" placeholder="例如 192.168.1.20，多个 IP 用逗号或换行分隔" autocomplete="off" spellcheck="false"></textarea>
+          <div class="help" id="lanHint"></div></div>
+      </div>
       <div class="f"><label>中转代理（可选，链式代理）</label><input class="in mono" id="eRelay" placeholder="留空 = 直连代理；填了 = 环境 → 中转 → 代理（落地），例如 socks5://用户名:密码@1.2.3.4:1080" autocomplete="off" spellcheck="false">
         <div class="help">优先使用代理库为落地节点设置的中转。此处仅用于未预设中转的节点。</div></div>
       <div class="g2">
@@ -1069,8 +1084,9 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
 
 <!-- ===== 弹窗：端口映射（像 VS Code 的「端口」面板）===== -->
 <div class="modal" id="mPorts" style="width:720px">
-  <div class="dh"><h2 id="pTitle">端口</h2><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
+  <div class="dh"><h2 id="pTitle">端口</h2><span class="spacer"></span><button class="btn sm" id="pEditLan">局域网设置</button><button class="ib" onclick="closeAll()">✕</button></div>
   <div class="dbody">
+    <div id="pLan"></div>
     <div class="help" style="margin-bottom:12px">添加一个端口（比如 8000），电脑上的 <span class="mono">localhost:8000</span> 就是环境里的 8000。环境自己的浏览器访问 localhost 本来就是环境里的，不用加。</div>
     <div class="row" style="margin-bottom:12px"><input class="in mono" id="pAdd" placeholder="环境里的端口，如 8000" style="width:190px" inputmode="numeric">
       <input class="in mono" id="pAddHost" placeholder="电脑端口（默认同号）" style="width:190px" inputmode="numeric"><button class="btn pri" onclick="addPort()">添加端口</button><span class="hint" id="pMsg"></span></div>
@@ -1454,7 +1470,14 @@ function syncUdp(pick=false){
   if(unavailable||pick)$("eUDP").checked=!unavailable&&!!selected?.udp;
 }
 $("eRelay").addEventListener("input",()=>syncUdp());
-function setPMode(v){pMode=v;
+function paintLan(){
+  const enabled=$("eLanOut").checked||$("eLanIn").checked;
+  const ips=$("eLanIPs").value.split(/[，,、;；\s]+/).filter(Boolean);
+  $("eLanStatus").textContent=!enabled?"关闭":pMode==="offline"?"离线暂停":new Set(ips).size+" 个 IP";
+  $("lanHint").textContent=enabled&&!ips.length?"请至少添加一个设备 IP。":"只支持私有 IPv4，最多 64 个。离线、联网检查未通过或退出管理服务时暂停。";
+}
+for(const id of ["eLanOut","eLanIn","eLanIPs"])$(id).oninput=paintLan;
+function setPMode(v){pMode=v;paintLan();
   const off=v==="offline";$("offlineHint").hidden=!off;$("bTest").parentElement.style.display=off?"none":"";
   syncUdp(true);$("eRelay").disabled=off;document.querySelectorAll("#pMode button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));$("pLib").style.display=v==="lib"?"":"none";$("pCustom").style.display=v==="custom"?"":"none";$("testRes").innerHTML=""}
 document.querySelectorAll("#eType button").forEach(b=>b.onclick=()=>setEType(b.dataset.v));
@@ -1505,6 +1528,8 @@ async function openEditor(env){
       available.textContent="环境当前使用 "+(state.current==="chrome"?"Google Chrome":"Firefox")+"，切换时会关闭原浏览器。";
     }else if(state.chrome!==true)available.textContent="尚未检测到环境镜像，无法确认 Chrome 是否已安装。";
   }).catch(()=>{});
+  $("eLanIn").checked=!!env?.lan?.inbound;$("eLanOut").checked=!!env?.lan?.outbound;
+  $("eLanIPs").value=(env?.lan?.ips||[]).join("\n");paintLan();
   $("eGPS").checked=!!env?.virtualGPS;
   $("eAuto").checked=env?env.autostartBrowser:true;$("eFwd").checked=env?!!env.forwardLocalhost:false;$("eAwake").checked=env?!!env.keepAwake:false;$("startNowL").style.display=env?"none":"";
   $("eUDP").checked=!!(env&&env.udp);syncUdp();$("testRes").innerHTML="";renderPick();dtab("base");
@@ -1529,26 +1554,31 @@ async function pickFolder(id){const r=await api("/api/pick-folder",{start:$(id).
 async function saveEnv(){
   const body=Object.assign({name:$("eName").value.trim(),group:$("eGroup").value.trim(),note:$("eNote").value.trim(),dir:$("eDir").value.trim(),root:$("eRoot").value.trim(),
     tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:$("eRelay").value.trim(),udp:$("eUDP").checked,screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
+    lan:{inbound:$("eLanIn").checked,outbound:$("eLanOut").checked,ips:$("eLanIPs").value},
     virtualGPS:$("eGPS").checked,autostartBrowser:$("eAuto").checked,forwardLocalhost:$("eFwd").checked,keepAwake:$("eAwake").checked,startNow:$("eStart").checked,kind:eKind},drawerProxy());
   if(!editing&&!body.name){dtab("base");toast("请填环境名称");return}
   if(pMode==="lib"&&!pPicked){dtab("proxy");toast("请选择一个代理");return}
   if(pMode==="custom"&&(!body.proxy.host||!body.proxy.port)){dtab("proxy");toast("请填代理地址和端口");return}
   if(!body.dir&&eKind==="dev"){dtab("proj");toast("请选择项目目录");return}
   const b=$("bSave");b.disabled=true;
-  try{const r=await api(editing?`/api/envs/${editing}/edit`:"/api/envs",body);toast(r.message);if(r.field==="browser"){dtab("browser");$("browserAvailability").textContent=r.message}if(r.ok){closeAll();await loadEnvs();pollFast()}}
+  try{const r=await api(editing?`/api/envs/${editing}/edit`:"/api/envs",body);toast(r.message);if(r.field==="lan"){dtab("net");$("lanHint").textContent=r.message;$("eLanIPs").focus()}if(r.field==="browser"){dtab("browser");$("browserAvailability").textContent=r.message}if(r.ok){closeAll();await loadEnvs();pollFast()}}
   finally{b.disabled=false}
 }
 async function doClone(){const r=await api(`/api/envs/${cloneFrom}/clone`,{name:$("cName").value.trim()});toast(r.message);if(r.ok){closeAll();loadEnvs()}}
 
 /* ---------- 端口映射 ---------- */
 let pEnv="",pTimer=null;
+$("pEditLan").onclick=async()=>{const env=ENVS.find(e=>e.name===pEnv);if(env){closeAll();await openEditor(env);dtab("net")}};
 async function openPorts(n){pEnv=n;$("pTitle").textContent="端口 · "+n;$("pMsg").textContent="";$("pAdd").value="";$("pAddHost").value="";openModal("mPorts");
   await loadPorts();clearInterval(pTimer);pTimer=setInterval(()=>{if($("mPorts").classList.contains("on"))loadPorts();else clearInterval(pTimer)},2500);setTimeout(()=>$("pAdd").focus(),50)}
 async function loadPorts(){
   const r=await api(`/api/envs/${pEnv}/ports`);
+  const policy=r.lan||{},state=r.lanStatus||{};
+  const directions=[policy.outbound?"环境 → 内网":"",policy.inbound?"内网 → 环境":""].filter(Boolean);
+  $("pLan").textContent=directions.length?directions.join(" · ")+"　"+(state.message||(r.running?"离线或等待联网检查":"环境已停止"))+" · 白名单 "+policy.ips.join("、"):"局域网访问已关闭，端口仅限本机。";
   $("pRows").innerHTML=r.ports.length?r.ports.map(p=>`<tr>
     <td class="mono"><b>${p.env}</b>${p.manual?"":' <span class="tag">自动</span>'}</td>
-    <td class="mono">${p.host?`<a href="#" data-open="http://localhost:${p.host}">localhost:${p.host}</a>${p.host!==p.wantHost?` <span class="c-warn" title="电脑上 ${p.wantHost} 被占用">（${p.wantHost} 被占用）</span>`:""}`:'<span class="c-mute">'+(r.running?"等待中":"环境没在运行")+'</span>'}</td>
+    <td class="mono">${p.host?`<a href="#" data-open="http://localhost:${p.host}">localhost:${p.host}</a>${p.host!==p.wantHost?` <span class="c-warn" title="电脑上 ${p.wantHost} 被占用">（${p.wantHost} 被占用）</span>`:""}`:'<span class="c-mute">'+(r.running?"等待中":"环境没在运行")+'</span>'}${(state.addresses?.[p.env]||[]).map(addr=>'<br><span class="c-ok">'+esc(addr)+'</span>').join("")}</td>
     <td class="mono c-mute">${esc(p.proc)||"—"}</td>
     <td>${p.listening?'<span class="c-ok">● 服务运行中</span>':'<span class="c-mute">○ 环境里还没有服务在监听</span>'}</td>
     <td style="text-align:right;white-space:nowrap">${p.host?`<button class="btn sm" data-open="http://localhost:${p.host}">打开</button> `:""}${p.manual?`<button class="btn sm" data-rm="${p.env}">停止转发</button>`:""}</td></tr>`).join("")
