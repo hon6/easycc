@@ -827,7 +827,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
     <div class="dsec" id="s-browser">
       <div class="g2">
         <div class="f"><label>浏览器</label><select class="in" id="eBrowser"><option value="firefox">Firefox</option><option value="chrome">Google Chrome</option></select>
-          <div class="help">都是英文界面；换浏览器后登录数据各自独立</div></div>
+          <div class="help" id="browserAvailability">不同浏览器的登录数据各自独立</div></div>
         <div class="f"><label>分辨率</label><select class="in" id="eScreen"><option value="">随机（常见分辨率）</option><option>1920x1080</option><option>1536x864</option><option>1440x900</option><option>1366x768</option><option>1680x1050</option><option>1600x900</option><option>1600x1000</option><option>1280x800</option><option>2560x1440</option></select></div>
         <div class="f"><label>时区</label><input class="in mono" id="eTz" list="tzs" placeholder="自动（跟随出口 IP）"></div>
         <div class="f"><label>语言</label><input class="in mono" id="eLang" placeholder="自动（跟随出口国家）"></div>
@@ -1277,9 +1277,29 @@ $("envRows").addEventListener("click",async e=>{
   else if(a==="desktop"){
     // The Mac app restores native windows itself. A named WebKit target can stay hidden after close.
     const native=!!window.webkit?.messageHandlers?.cboxopen;
-    const child=window.open(env.desktopURL,native?"_blank":"easycc_desktop_"+n);
+    const prep=SYS.wsl&&env.kind==="dev"&&!native;
+    const child=window.open(prep?"":env.desktopURL,native?"_blank":"easycc_desktop_"+n);
     if(!native&&!child){toast("桌面窗口被拦截，请允许本站打开弹窗");return}
     if(!native)child.focus();
+    if(prep){
+      const show=text=>{
+        try{
+          if(child.location.href!=="about:blank")return false;
+          child.document.title=n+" 桌面";
+          const body=child.document.body;
+          body.style.cssText="margin:0;min-height:100vh;display:grid;place-items:center;background:#1c1c1e;color:#eee;font:14px system-ui";
+          body.textContent=text;return true;
+        }catch{return false}
+      };
+      show("正在启动桌面和任务栏…");
+      let r;
+      try{r=await api(`/api/envs/${n}/prepare-desktop`,{})}
+      catch{r={ok:false,message:"无法连接本机管理服务，请重新打开桌面"}}
+      if(child.closed)return;
+      if(!r.ok){if(!show(r.message))toast(r.message);return}
+      if(r.message)toast(r.message);
+      child.location.replace(env.desktopURL);
+    }
     api(`/api/envs/${n}/opened`,{});
   }
   else if(a==="link"){openUrlModal("",n)}
@@ -1308,7 +1328,7 @@ function showMenu(btn,env){
   m.innerHTML=`<button data-m="edit">编辑</button><button data-m="clone">复制环境</button>
     ${run&&env.nativeDesktop?'<button data-m="native">Mac 屏幕共享</button>':""}
     ${env.offline?"":'<button data-m="clash">手机订阅（Clash）</button>'}
-    ${run?`${env.kind!=="dev"?`<button data-m="admin">环境后台</button>`:`<button data-m="shell">打开终端（不启动 Claude）</button>`}<hr><button data-m="restart">重启</button><button data-m="stop">停止</button>`:""}
+    ${run?`${env.kind!=="dev"?`<button data-m="admin">环境后台</button>`:""}<button data-m="shell">打开终端（不启动 Claude）</button><hr><button data-m="restart">重启</button><button data-m="stop">停止</button>`:""}
     <hr><button data-m="rm" class="danger">删除环境</button>`;
   const r=btn.getBoundingClientRect();m.style.display="block";
   m.style.left=Math.min(r.right-170,innerWidth-180)+"px";m.style.top=Math.min(r.bottom+4,innerHeight-m.offsetHeight-8)+"px";
@@ -1380,6 +1400,19 @@ async function openEditor(env){
   $("eDir").value=env?env.path:"";$("eRoot").value="";setKind(env?env.kind:"dev");$("kindF").style.display=env?"none":"";
   $("eTz").value=env?env.tzOverride:"";$("eLang").value=env?env.acceptLanguage:"";$("eExpect").value=env?env.expectIP:"";$("eRule").value=env&&env.exitRule||"country";$("eRelay").value=env&&!env.relayId?env.relay||"":"";
   $("eScreen").value=env&&env.screen?env.screen:"";if(env&&env.screen&&$("eScreen").value!==env.screen){$("eScreen").insertAdjacentHTML("beforeend",`<option>${esc(env.screen)}</option>`);$("eScreen").value=env.screen}$("eBrowser").value=env&&env.browser||"firefox";$("personaRow").style.display=env?"":"none";EDITING=env&&env.name;$("eCpus").value=env&&env.cpus?env.cpus:"";$("eMem").value=env&&env.memory?env.memory:"4G";
+  const browser=$("eBrowser"),available=$("browserAvailability"),chrome=browser.querySelector('option[value="chrome"]');
+  chrome.disabled=false;chrome.textContent="Google Chrome";
+  available.textContent="不同浏览器的登录数据各自独立";
+  if(SYS.wsl)api("/api/windows/browsers",{env:editing||""}).then(state=>{
+    if(editing!==(env?.name||null))return;
+    if(state.chrome===false){
+      chrome.disabled=true;chrome.textContent="Google Chrome（镜像未安装）";
+      if(browser.value==="chrome")browser.value="firefox";
+      available.textContent="当前镜像仅有 Firefox。宿主机上的 Chrome 不会安装到环境中。";
+    }else if(state.current==="firefox"||state.current==="chrome"){
+      available.textContent="环境当前使用 "+(state.current==="chrome"?"Google Chrome":"Firefox")+"，切换时会关闭原浏览器。";
+    }else if(state.chrome!==true)available.textContent="尚未检测到环境镜像，无法确认 Chrome 是否已安装。";
+  }).catch(()=>{});
   $("eGPS").checked=!!env?.virtualGPS;
   $("eAuto").checked=env?env.autostartBrowser:true;$("eFwd").checked=env?!!env.forwardLocalhost:false;$("eAwake").checked=env?!!env.keepAwake:false;$("startNowL").style.display=env?"none":"";
   $("eUDP").checked=!!(env&&env.udp);syncUdp();$("testRes").innerHTML="";renderPick();dtab("base");
@@ -1410,7 +1443,7 @@ async function saveEnv(){
   if(pMode==="custom"&&(!body.proxy.host||!body.proxy.port)){dtab("proxy");toast("请填代理地址和端口");return}
   if(!body.dir&&eKind==="dev"){dtab("proj");toast("请选择项目目录");return}
   const b=$("bSave");b.disabled=true;
-  try{const r=await api(editing?`/api/envs/${editing}/edit`:"/api/envs",body);toast(r.message);if(r.ok){closeAll();await loadEnvs();pollFast()}}
+  try{const r=await api(editing?`/api/envs/${editing}/edit`:"/api/envs",body);toast(r.message);if(r.field==="browser"){dtab("browser");$("browserAvailability").textContent=r.message}if(r.ok){closeAll();await loadEnvs();pollFast()}}
   finally{b.disabled=false}
 }
 async function doClone(){const r=await api(`/api/envs/${cloneFrom}/clone`,{name:$("cName").value.trim()});toast(r.message);if(r.ok){closeAll();loadEnvs()}}

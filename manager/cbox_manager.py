@@ -567,6 +567,62 @@ def parse_forward_list(v):
     return out
 
 
+# Dev sessions normally run Openbox without a panel. Attach the packaged
+# desktop on demand, without restarting X, running a second window manager
+# or changing HOME_DESKTOP (which would disable development services).
+_DEV_DESKTOP = r"""
+set -eu
+cd "$HOME"
+for i in $(seq 1 40); do
+    if [ -S /tmp/.X11-unix/X1 ] && xrandr --current >/dev/null 2>&1; then break; fi
+    sleep .1
+done
+xrandr --current >/dev/null 2>&1 || exit 20
+exec 9>>/tmp/.easycc-desktop-start.lock
+flock -w 5 9 || exit 21
+panel() { pgrep -u "$(id -u)" -x tint2 >/dev/null; }
+files() { pgrep -u "$(id -u)" -f '(^|/)pcmanfm --desktop( |$)' >/dev/null; }
+launch() { setsid "$@" 9>&- </dev/null >/dev/null 2>&1 & }
+if [ -x /usr/local/bin/cbox-desktop ] && command -v tint2 >/dev/null && command -v pcmanfm >/dev/null; then
+    if ! panel; then
+        launch /usr/local/bin/cbox-desktop
+    elif ! files; then
+        launch pcmanfm --desktop
+    fi
+    for i in $(seq 1 35); do
+        if panel && files; then exit 0; fi
+        sleep .1
+    done
+    panel && exit 22
+fi
+# Older images or an unwritable panel config must still offer a usable session.
+command -v xterm >/dev/null || exit 23
+if ! pgrep -u "$(id -u)" -x xterm >/dev/null; then
+    launch xterm -fa monospace -fs 12 -e bash -l
+    sleep .4
+fi
+pgrep -u "$(id -u)" -x xterm >/dev/null && exit 24
+exit 23
+"""
+
+
+def prepare_dev_desktop(name):
+    profile = read_json(os.path.join(inst_dir(name), "profile.json"), {})
+    if not IS_WSL or profile.get("kind", "dev") != "dev":
+        return {"ok": False, "message": "仅适用于 Windows 开发环境"}
+    if FAKE:
+        return {"ok": True}
+    code, _ = rt_exec(name, ["runuser", "-u", "dev", "--", "env", "-i",
+                             "HOME=/home/dev", "USER=dev", "DISPLAY=:1", "LANG=en_US.UTF-8",
+                             "PATH=/usr/local/bin:/usr/bin:/bin", "bash", "-c", _DEV_DESKTOP], timeout=18)
+    messages = {20: "图形服务尚未就绪，请稍后重新打开桌面",
+                21: "桌面正在启动，请稍后再试",
+                22: "已启动任务栏，桌面图标未就绪",
+                24: "任务栏未启动，已打开终端"}
+    return {"ok": code in (0, 22, 24), "message": "" if not code else
+            messages.get(code, "无法启动桌面组件，请检查环境运行状态")}
+
+
 def screen_sharing(name):
     """Offer the local VNC display to the Mac viewer for a single session."""
     if not IS_MAC or runtime() != "vm" or "easycc-" + name not in running_names()[0]:
@@ -1431,6 +1487,58 @@ def persona_reset(name):
     return {"ok": True, "message": "已换成新的机器身份（%s · %s 核）%s" % (hw["screen"], hw["cpus"], "，重启环境后生效" if running else "，下次启动生效")}
 
 
+def windows_browsers(name=""):
+    """Check the Linux environment, not the browser installed on the host."""
+    if not IS_WSL or FAKE:
+        return {}
+    if name and "easycc-" + name in running_names()[0]:
+        code, out = rt_exec(name, ["sh", "-c",
+            'cat /run/cbox/browser 2>/dev/null || echo unknown; '
+            'if test -x /usr/bin/google-chrome; then echo installed; else echo missing; fi'], 8)
+        if not code and out.splitlines()[-1:] in (["installed"], ["missing"]):
+            return {"chrome": out.endswith("installed"), "current": out.splitlines()[0]}
+        return {}
+    if runtime() != "docker":
+        return {}
+    try:
+        probe = subprocess.run([rt_bin(), "run", "--rm", "--pull=never", "--network", "none",
+                                "--entrypoint", "/usr/bin/test", "easycc:latest", "-x", "/usr/bin/google-chrome"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+        if probe.returncode in (0, 1):
+            return {"chrome": probe.returncode == 0}
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {}
+
+
+_CHROME_MISSING = "当前环境镜像未安装 Google Chrome，无法切换。Windows 本机的 Chrome 不能直接用于隔离环境。"
+
+
+def _apply_windows_browser(name, engine, auto):
+    # The guest config is a filtered copy. Update only browser settings inside
+    # the container, leaving host credentials and per-session settings alone.
+    if engine not in ("chrome", "firefox") or auto not in ("0", "1"):
+        return False
+    script = r"""
+set -eu
+cfg=/etc/cbox/config.env
+test -f "$cfg"
+if [ "$1" = chrome ]; then test -x /usr/bin/google-chrome; fi
+tmp=$(mktemp /etc/cbox/.browser.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+sed -e '/^BROWSER=/d' -e '/^AUTOSTART_BROWSER=/d' "$cfg" > "$tmp"
+printf '\nBROWSER=%s\nAUTOSTART_BROWSER=%s\n' "$1" "$2" >> "$tmp"
+mv -f "$tmp" "$cfg"
+# Correcting an old Chrome fallback must not close the existing Firefox session.
+if [ "$(cat /run/cbox/browser 2>/dev/null)" = "$1" ]; then exit 0; fi
+# The older helper exits 1 when browser autostart is disabled.
+if ! /usr/local/sbin/cbox-userland restart-browser; then test "$2" = 0; fi
+test "$(cat /run/cbox/browser)" = "$1"
+"""
+    code, _ = rt_exec(name, ["bash", "-c", script, "easycc-browser", engine, auto], 25)
+    return code == 0
+
+
 def create_env(b):
     hw = random_hw()
     if b.get("offline") is True:
@@ -1440,6 +1548,8 @@ def create_env(b):
     if errs:
         return {"ok": False, "message": "；".join(errs)}
     name = b["name"].strip()
+    if IS_WSL and not FAKE and b.get("browser") == "chrome" and windows_browsers().get("chrome") is not True:
+        return {"ok": False, "message": _CHROME_MISSING, "field": "browser"}
     kind = b["kind"] if b.get("kind") in ("desktop", "browser") else "dev"
     d = os.path.expanduser(host_path(b.get("dir", "")))
     if not d:
@@ -1512,6 +1622,11 @@ def edit_env(name, b):
         new_conf["BROWSER"] = b["browser"]
     if "forwardLocalhost" in b:
         new_conf["FORWARD_LOCALHOST"] = "1" if b["forwardLocalhost"] else "0"
+    changed_browser = bool(new_conf.get("BROWSER") and (old.get("BROWSER") or "firefox") != new_conf["BROWSER"])
+    if IS_WSL and not FAKE and changed_browser and new_conf["BROWSER"] == "chrome":
+        available = windows_browsers(name).get("chrome")
+        if available is not True:
+            return {"ok": False, "message": _CHROME_MISSING if available is False else "无法确认 Chrome 是否已安装，请先启动环境", "field": "browser"}
     if ("easycc-" + name) in running_names()[0]:
         new_conf["PROJECT"] = env_info(name, True)["project"]
     update_env(conf_path, new_conf)
@@ -1535,9 +1650,18 @@ def edit_env(name, b):
         msgs.append("正在切换项目目录")
     if running and meta_up:
         msgs.append("CPU / 内存重启环境后生效")
-    if running and new_conf.get("BROWSER") and (old.get("BROWSER") or "firefox") != new_conf["BROWSER"]:
-        threading.Thread(target=rt_exec, args=(name, ["/usr/local/sbin/cbox-userland", "restart-browser"], 60), daemon=True).start()
-        msgs.append("正在换成 %s（两个浏览器的登录数据各自独立）" % ("Chrome" if new_conf["BROWSER"] == "chrome" else "Firefox"))
+    if running and changed_browser and not (net_changed or gps_changed):
+        engine = new_conf["BROWSER"]
+        if IS_WSL and not FAKE:
+            auto = new_conf.get("AUTOSTART_BROWSER", old.get("AUTOSTART_BROWSER", "1"))
+            if _apply_windows_browser(name, engine, auto):
+                msgs.append("已设置 " + ("Chrome" if engine == "chrome" else "Firefox") +
+                            ("，浏览器自启动已关闭" if auto == "0" else ""))
+            else:
+                msgs.append("浏览器切换未完成，请重启环境后检查")
+        else:
+            threading.Thread(target=rt_exec, args=(name, ["/usr/local/sbin/cbox-userland", "restart-browser"], 60), daemon=True).start()
+            msgs.append("正在换成 %s（两个浏览器的登录数据各自独立）" % ("Chrome" if engine == "chrome" else "Firefox"))
     if running and not (net_changed or gps_changed) and "forwardLocalhost" in b and (old.get("FORWARD_LOCALHOST", "0") == "1") != bool(b["forwardLocalhost"]):
         subprocess.Popen(["bash", CLI, "portfwd", name], env=cli_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          stdin=subprocess.DEVNULL, start_new_session=True)
@@ -2703,6 +2827,27 @@ def pick_folder(start="", title="选择项目目录"):
 
 
 def open_terminal(name, what):
+    if IS_WSL and not FAKE:
+        # A semicolon in a shell string is a new tab to Windows Terminal.
+        # Pass only individual, validated arguments to the system console.
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or what not in ("shell", "claude"):
+            return {"ok": False, "message": "无效的终端请求"}
+        if "easycc-" + name not in running_names()[0]:
+            return {"ok": False, "message": "请先启动环境"}
+        args = ["/mnt/c/Windows/System32/cmd.exe", "/d", "/c", "start", "", "wsl.exe",
+                "-d", "easyCC", "-u", "root", "--exec", "/usr/bin/docker", "exec", "-it",
+                "-u", "dev", "-w", "/workspace", "easycc-" + name]
+        if what == "claude":
+            args += ["tmux", "new-session", "-A", "-s", "claude", "-c", "/workspace",
+                     "--", "/usr/local/bin/cbox-claude"]
+        else:
+            args += ["bash", "-l"]
+        try:
+            subprocess.run(args, cwd="/mnt/c/", timeout=8, check=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "message": "Windows 终端启动失败，请检查 WSL 互操作"}
+        return {"ok": True, "message": "已请求打开环境终端"}
     # 新开的终端用的是系统环境，找不到 App 自带的运行时：把路径等一起带上
     env = cli_env()
     pre = "export PATH=%s EASYCC_HOME=%s%s; clear; " % (shq(env.get("PATH", "")), shq(BASE),
@@ -2714,12 +2859,6 @@ def open_terminal(name, what):
         osa = 'tell application "Terminal" to do script "%s"\ntell application "Terminal" to activate' % cmd.replace("\\", "\\\\").replace('"', '\\"')
         subprocess.Popen(["osascript", "-e", osa])
         return {"ok": True, "message": "已在终端里打开"}
-    if IS_WSL:
-        # Windows Terminal（Win11 自带），没有就用系统的命令行窗口
-        cmdexe = "/mnt/c/Windows/System32/cmd.exe"
-        inner = "wsl.exe -d easyCC -u root -- bash -lc %s" % shq("export EASYCC_HOME=%s; %s; exec bash" % (shq(BASE), cmd))
-        subprocess.Popen([cmdexe, "/c", "start", "", "wt.exe", inner], cwd="/mnt/c/")
-        return {"ok": True, "message": "已在终端里打开"}
     for term in (["x-terminal-emulator", "-e"], ["gnome-terminal", "--"], ["konsole", "-e"], ["xterm", "-e"]):
         if shutil.which(term[0]):
             subprocess.Popen(term + ["bash", "-lc", cmd + "; exec bash"], env=cli_env())
@@ -2730,6 +2869,12 @@ def open_terminal(name, what):
 def open_vscode(name):
     if FAKE:
         return {"ok": True, "message": "（演示）已用 VS Code 打开"}
+    if IS_WSL:
+        import cbox_vscode
+        if "easycc-" + name not in running_names()[0]:
+            return {"ok": False, "message": "请先启动环境"}
+        port = read_env(os.path.join(inst_dir(name), "meta.env")).get("SSH_PORT")
+        return cbox_vscode.windows_open(name, BASE, port)
     if IS_MAC and runtime() == "vm":
         import cbox_vscode
         editor = "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
@@ -3610,6 +3755,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, clone_env(name, b))
             if act == "terminal":
                 return self.send(200, open_terminal(name, b.get("what", "shell")))
+            if act == "prepare-desktop":
+                return self.send(200, prepare_dev_desktop(name))
             if act == "native-desktop":
                 return self.send(200, screen_sharing(name))
             if act == "vscode":
@@ -3706,6 +3853,11 @@ class Handler(BaseHTTPRequestHandler):
                              "%s / %s" % (VERSION, updates.ACTIVE)))
         if path == "/api/proxies/update":
             return self.send(200, update_proxy(b))
+        if path == "/api/windows/browsers":
+            name = b.get("env", "")
+            if name and name not in env_names():
+                return self.send(400, {})
+            return self.send(200, windows_browsers(name))
         if path == "/api/pick-folder":
             return self.send(200, pick_folder(b.get("start", ""), str(b.get("title") or "选择项目目录")[:40]))
         cancel = re.fullmatch(r"/api/jobs/([0-9a-f]{10})/cancel", path)
