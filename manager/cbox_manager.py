@@ -237,27 +237,74 @@ def _vm_data_id():
         return ""
 
 
-def vm_image_marked():
+def _vm_image_status(timeout=10):
+    """A sleeping legacy VM may have an image even if it never wrote a marker."""
+    disk = _vm_data_id()
+    marker = os.path.join(VM_DIR, "image-loaded")
+    if not vm_up():
+        if not disk:
+            return False if not os.path.exists(os.path.join(VM_DIR, "data.img")) else None
+        try:
+            with open(marker, encoding="ascii") as f:
+                return True if f.read().strip() == disk else None
+        except (OSError, UnicodeError):
+            return None
     try:
-        return open(os.path.join(VM_DIR, "image-loaded")).read().strip() == _vm_data_id() != ""
-    except OSError:
-        return False
+        p = subprocess.run([rt_bin("vm"), "image", "inspect", "easycc:latest"],
+                           capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode and b"no such image" not in p.stderr.lower() and b"no such object" not in p.stderr.lower():
+        return None  # An unavailable daemon is not evidence of a missing image.
+    present = p.returncode == 0
+    if disk and disk == _vm_data_id():
+        try:
+            if present:
+                with tempfile.NamedTemporaryFile(dir=VM_DIR, delete=False, mode="w") as f:
+                    f.write(disk)
+                try:
+                    os.replace(f.name, marker)
+                finally:
+                    if os.path.exists(f.name):
+                        os.remove(f.name)
+            else:
+                os.unlink(marker)
+        except OSError:
+            pass  # The live result remains valid if the cache cannot be updated.
+    return present
 
 
 def vm_ensure_image(job):
-    """vm 运行时启动环境前：虚拟机开起来、镜像在不在；不在就按设置里的地址下载载入（比在虚拟机里现构建快得多）"""
+    """Verify the actual VM tag before downloading and after every import."""
     if not vm_up():
         _emit(job, "▸ 启动 easyCC 虚拟机")
-        r = subprocess.run(["bash", CLI, "vm", "start"], capture_output=True, text=True, env=cli_env(), timeout=180)
-        if r.returncode != 0:
-            _emit(job, (r.stdout + r.stderr).strip()[-300:])
+        if _setup_command(job, ["bash", CLI, "vm", "start"], 180, env=cli_env()):
             return False
-    if subprocess.run([rt_bin("vm"), "image", "inspect", "easycc:latest"], capture_output=True, timeout=30).returncode == 0:
+    _emit(job, "正在检查虚拟机中的 easycc:latest…")
+    status = _vm_image_status(30)
+    if status is None or not vm_up():
+        _emit(job, "无法确认镜像状态，请检查虚拟机连接后重试，未重新下载")
+        return False
+    if status and not (job["kind"] == "build" and job.get("arg") == "rebuild"):
+        _emit(job, "环境镜像已就绪，直接使用已有镜像")
         return True
-    if not settings().get("imageURL"):
-        return True  # CLI 载入校验过的离线底包
-    _emit(job, "▸ 虚拟机里还没有环境镜像，先下载")
-    return _pull_image(job) == 0
+    if job["kind"] != "build" and settings().get("imageURL"):
+        return _pull_image(job) == 0
+    # The bundled CLI rechecks the same cached archive and handles Rosetta.
+    _download_for_import(job)
+    _emit(job, "校验通过，正在导入虚拟机，请勿退出…")
+    if _setup_command(job, ["bash", CLI, "build", "--arch", "amd64"], 900, env=cli_env()):
+        _emit(job, "导入失败，已保留校验过的底包")
+        return False
+    return _verify_vm_import(job)
+
+
+def _verify_vm_import(job):
+    if vm_up() and _vm_image_status(30) is True:
+        _emit(job, "环境镜像已就绪，可以创建或启动环境")
+        return True
+    _emit(job, "导入后未能验证 easycc:latest，请检查虚拟机连接和镜像标签")
+    return False
 
 
 def vm_up():
@@ -387,9 +434,9 @@ def runtime_plan(rt, error):
     return plan("check", "重新检测", "运行时暂时无法连接。请检查服务和当前用户权限，或在设置中切换运行时。")
 
 
-def _setup_command(job, args, timeout):
+def _setup_command(job, args, timeout, env=None):
     # 将安装器的实际输出同步给引导页与任务日志，避免等待授权时阻塞管理服务。
-    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="replace") as p:
         def read_output():
             for line in p.stdout:
@@ -1709,7 +1756,7 @@ def start_job(kind, name="", arg=""):
             for other in _jobs.values():
                 if other["kind"] == kind and other["state"] in ("queued", "running"):
                     return other["id"]
-        if kind == "build" and IS_WSL:
+        if kind == "build":
             for other in _jobs.values():
                 if other.get("preparingImage") and not other.get("cancelRequested"):
                     return other["id"]
@@ -1838,6 +1885,18 @@ def _base_download(job):
     raise ValueError("环境底包完整性校验失败，未导入")
 
 
+def _download_for_import(job):
+    with _jobs_lock:
+        job["downloading"] = True
+    try:
+        return _base_download(job)
+    finally:
+        with _jobs_lock:
+            job["downloading"] = False
+            if job.get("cancelRequested"):
+                raise _DownloadCancelled()
+
+
 def _wsl_image(job):
     _emit(job, "正在检查 Windows 内置 Docker 和环境镜像…")
     cmd = rt_bin()
@@ -1846,15 +1905,7 @@ def _wsl_image(job):
     if job["kind"] != "build" and not subprocess.run(
             [cmd, "image", "inspect", "easycc:latest"], capture_output=True, timeout=15).returncode:
         return
-    with _jobs_lock:
-        job["downloading"] = True
-    try:
-        path = _base_download(job)
-    finally:
-        with _jobs_lock:
-            job["downloading"] = False
-            if job.get("cancelRequested"):
-                raise _DownloadCancelled()
+    path = _download_for_import(job)
     _emit(job, "底包校验通过，正在导入 Docker，解压期间请勿退出…")
     args = [cmd, "import", "--platform", "linux/amd64", "--change",
             "ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 DISPLAY=:1", "--change", "WORKDIR /projects",
@@ -1900,9 +1951,15 @@ def _run_job(job):
             if job["kind"] == "build":
                 job["code"] = 0
                 return
-        if job["kind"] in ("start", "restart", "open-url") and runtime() == "vm" and not vm_ensure_image(job):
-            job["code"] = 1
-            return
+        if job["kind"] in ("start", "restart", "open-url", "build") and runtime() == "vm":
+            job["preparingImage"] = True
+            try:
+                ready = vm_ensure_image(job)
+            finally:
+                job["preparingImage"] = False
+            if not ready or job["kind"] == "build":
+                job["code"] = 0 if ready else 1
+                return
         if job["kind"] == "open-url":
             if ("easycc-" + job["env"]) not in running_names()[0]:
                 _emit(job, "▸ 环境没在运行，先启动")
@@ -2005,14 +2062,14 @@ def _pull_image(job):
                                  "--platform", "linux/" + settings().get("arch", "amd64")], stdout=subprocess.PIPE)
         p = subprocess.run([rt_bin(rt), "load"], stdin=conv.stdout, capture_output=True, text=True)
         conv.wait()
-        if p.returncode == 0 and rt == "vm":
-            open(os.path.join(VM_DIR, "image-loaded"), "w").write(_vm_data_id())
     else:
         cmd = [rt, "image", "load", "-i", dest] if rt == "container" else [rt, "load", "-i", dest]
         p = subprocess.run(cmd, capture_output=True, text=True)
     for l in (p.stdout + p.stderr).splitlines()[-5:]:
         _emit(job, l)
     os.remove(dest)
+    if rt == "vm" and not p.returncode:
+        return 0 if _verify_vm_import(job) else 1
     return p.returncode
 
 
@@ -2057,7 +2114,8 @@ def jobs_payload():
     with _jobs_lock:
         js = sorted(_jobs.values(), key=lambda j: j["createdAt"], reverse=True)[:30]
         return [{"id": j["id"], "kind": j["kind"], "env": j["env"], "title": j["title"],
-                 "canCancel": _can_cancel(j), "progress": j.get("progress"), "state": j["state"], "code": j["code"],
+                 "canCancel": _can_cancel(j), "progress": j.get("progress"),
+                 "preparingImage": bool(j.get("preparingImage")), "state": j["state"], "code": j["code"],
                  "createdAt": j["createdAt"], "endedAt": j["endedAt"], "last": j["lines"][-1] if j["lines"] else ""} for j in js]
 
 
@@ -2894,8 +2952,8 @@ def system_info():
     image = False
     if FAKE:
         image = True
-    elif rt == "vm" and not vm_up():
-        image = vm_image_marked()
+    elif rt == "vm":
+        image = None if err else _vm_image_status()
     elif rt and not err:
         try:
             image = subprocess.run([rt_bin(rt), "image", "inspect", "easycc:latest"], capture_output=True, timeout=10).returncode == 0
@@ -3864,7 +3922,7 @@ class Handler(BaseHTTPRequestHandler):
         if cancel:
             return self.send(200, cancel_job(cancel.group(1)))
         if path == "/api/build":
-            return self.send(200, {"ok": True, "job": start_job("build")})
+            return self.send(200, {"ok": True, "job": start_job("build", arg="rebuild" if b.get("rebuild") is True else "")})
         if path == "/api/image/pull":
             if not settings().get("imageURL"):
                 return self.send(200, {"ok": False, "message": "还没有设置镜像下载地址"})

@@ -757,7 +757,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
           <div class="kv"><div>镜像</div><div id="sImg">—</div></div>
           <div class="f" style="margin-top:12px"><label>镜像下载地址（预构建的镜像，留空 = 本机构建）</label><input class="in mono" id="sImgUrl" placeholder="https://…/easycc-amd64.tar"></div>
           <div class="f"><label>SHA-256（可选，下载后校验）</label><input class="in mono" id="sImgSha" placeholder="64 位十六进制"></div>
-          <div class="row" style="margin-top:4px"><button class="btn" onclick="saveImgSrc()">保存</button><button class="btn pri" onclick="pullImage()">下载镜像</button><button class="btn" onclick="buildImage()">本机构建</button></div>
+          <div class="row" style="margin-top:4px"><button class="btn" onclick="saveImgSrc()">保存</button><button class="btn pri" onclick="pullImage()">下载镜像</button><button class="btn" id="sBuild" onclick="buildImage(true)">本机构建</button></div>
         </div>
         <div class="card" id="stCard"><h3>存储</h3>
           <div class="kv" id="stLoc"></div>
@@ -1076,6 +1076,7 @@ const ICON={
 /* ---------- 导航 ---------- */
 function go(p){document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("on",b.dataset.p===p));
   document.querySelectorAll(".page").forEach(x=>{const on=x.id==="p-"+p;x.classList.toggle("on",on);x.style.display=on?"flex":"none"});
+  if(p==="envs"&&SYS.runtime)refreshImage();
   if(p==="proxies")loadProxies();if(p==="jobs")loadJobs();if(p==="cloud")loadCloud();if(p==="settings"){loadHotStatus();loadSystem();loadStorage().catch(()=>{})}
   try{localStorage.setItem("cbox-mgr-page",p)}catch(e){}}
 document.querySelectorAll("#nav button").forEach(b=>b.onclick=()=>go(b.dataset.p));
@@ -1170,15 +1171,31 @@ async function loadEnvs(){
   $("groupList").innerHTML=GROUPS.map(g=>`<option value="${esc(g)}">`).join("");
   $("groups").innerHTML=GROUPS.length?[`<button class="chip${grp?"":" on"}" data-g="">全部</button>`].concat(GROUPS.map(g=>`<button class="chip${grp===g?" on":""}" data-g="${esc(g)}">${esc(g)}</button>`)).join(""):"";
   USAGE=r.usage||null;renderEnvs();renderUsage();
-  const banner=[];
+  paintEnvBanner();
+  return ENVS;
+}
+function imageJob(){
+  return JOBS.find(j=>["running","queued"].includes(j.state)&&(j.preparingImage||j.kind==="build"||j.kind==="image-pull"));
+}
+function paintEnvBanner(){
+  const preparing=rtJob?.state==="running"||rtJob?.state==="queued";
+  const banner=[],job=imageJob();
   if(preparing||rtError||rtIntro.first){
-    const message=preparing?"正在准备运行时":rtError?(r.runtime?"运行时暂未连接":"需要安装运行时"):"首次使用，请先检查运行时";
+    const message=preparing?"正在准备运行时":rtError?(SYS.runtime?"运行时暂未连接":"需要安装运行时"):"首次使用，请先检查运行时";
     banner.push(`<div class="banner">${message}<span class="spacer"></span><button class="btn sm pri" onclick="showRuntime()">${preparing?"查看进度":"运行时引导"}</button></div>`);
   }
-  else if(SYS.image===false)banner.push(SYS.imageURL?`<div class="banner">还没有环境镜像，先下载一次（之后所有环境共用）。<span class="spacer"></span><button class="btn sm pri" onclick="pullImage()">下载环境镜像</button></div>`
-    :`<div class="banner">${SYS.wsl?"首次启动会自动下载并校验约 803 MiB 的环境底包，可在任务中查看进度。":"还没有环境镜像，第一次启动环境时会自动在本机构建（15–30 分钟）。"}<span class="spacer"></span><button class="btn sm" onclick="buildImage()">现在构建</button></div>`);
+  else if(job){
+    const progress=job.progress==null?"":" · "+job.progress+"%";
+    banner.push(`<div class="banner">正在准备环境镜像${progress}<span class="spacer"></span><button class="btn sm" id="viewImageJob">查看进度</button></div>`);
+  }else if(SYS.runtime==="vm"&&SYS.image===null){
+    banner.push('<div class="banner">镜像状态待确认，启动环境时会自动检查。<span class="spacer"></span><button class="btn sm" onclick="buildImage()">检查并准备</button></div>');
+  }else if(SYS.image===false){
+    if(SYS.imageURL)banner.push('<div class="banner">还没有环境镜像，先下载一次（之后所有环境共用）。<span class="spacer"></span><button class="btn sm pri" onclick="pullImage()">下载环境镜像</button></div>');
+    else if(SYS.wsl||SYS.runtime==="vm")banner.push('<div class="banner">可以直接新建环境，首次启动会自动准备镜像（约 803 MiB）。<span class="spacer"></span><button class="btn sm" onclick="buildImage()">提前准备</button></div>');
+    else banner.push('<div class="banner">首次启动环境时会自动在本机构建镜像。<span class="spacer"></span><button class="btn sm" onclick="buildImage()">现在构建</button></div>');
+  }
   $("envBanner").innerHTML=banner.join("");
-  return ENVS;
+  if($("viewImageJob"))$("viewImageJob").onclick=()=>showLog(job.id);
 }
 /* ---------- 资源占用 ---------- */
 let USAGE=null;
@@ -1936,10 +1953,12 @@ function openModal(id){$("mask").classList.add("on");$(id).classList.add("on")}
 /* ---------- 任务 ---------- */
 async function loadJobs(){
   const r=await api("/api/jobs");
-  const finished=r.jobs.some(j=>j.state==="done"&&["start","restart","build","image-pull","open-url"].includes(j.kind)
-    &&JOBS.some(old=>old.id===j.id&&["queued","running"].includes(old.state)));
-  if(finished&&SYS.image===false)loadSystem().then(loadEnvs).catch(()=>{});
+  // The first poll can already see a completed job, e.g. after sleep.
+  const finished=r.jobs.some(j=>["done","failed","cancelled"].includes(j.state)&&["start","restart","build","image-pull","open-url"].includes(j.kind)
+    &&!JOBS.some(old=>old.id===j.id&&old.state===j.state));
   JOBS=r.jobs;const act=JOBS.filter(j=>j.state==="running"||j.state==="queued").length;
+  if(finished)refreshImage();
+  paintEnvBanner();
   $("cJob").textContent=act||JOBS.length;$("cJob").classList.toggle("hot",!!act);
   $("jobRows").innerHTML=JOBS.length?JOBS.map(j=>`<div class="jrow" data-id="${j.id}">
     <span>${j.state==="running"?'<span class="spin"></span>':j.state==="queued"?'<span class="c-mute">◷</span>':j.state==="done"?'<span class="c-ok">✓</span>':j.state==="cancelled"?'<span class="c-mute">−</span>':'<span class="c-bad">✗</span>'}</span>
@@ -2040,8 +2059,26 @@ $("hotAuto").onchange=async()=>{
 $("hotCheck").onclick=e=>hotAction("check",e.currentTarget);
 $("hotApply").onclick=e=>hotAction("apply",e.currentTarget);
 $("hotRollback").onclick=e=>hotAction("rollback",e.currentTarget);
+let imageSeq=0;
+function paintImage(){
+  $("sImg").innerHTML=SYS.image?'<span class="c-ok">已就绪 easycc:latest</span>':SYS.image===null?'待确认，启动时自动检查':'<span class="c-warn">尚未准备</span>';
+  $("sBuild").textContent=SYS.runtime==="vm"?(SYS.image?"重新导入底包":"检查并准备"):"本机构建";
+  paintEnvBanner();
+}
+async function refreshImage(){
+  // A background image probe must not reset unsaved settings.
+  const seq=++imageSeq;
+  try{
+    const r=await api("/api/system");
+    if(seq!==imageSeq||r.runtime!==SYS.runtime)return;
+    SYS.image=r.image;
+    paintImage();
+  }catch{if(seq===imageSeq&&SYS.runtime==="vm"){SYS.image=null;paintImage()}}
+}
 async function loadSystem(){
-  SYS=await api("/api/system");
+  const seq=++imageSeq,system=await api("/api/system");
+  if(seq!==imageSeq&&system.runtime===SYS.runtime)system.image=SYS.image;
+  SYS=system;
   $("hotAuto").checked=!!SYS.checkHotfix;
   const mac=SYS.host.startsWith("macOS")||SYS.host.startsWith("Darwin");
   $("sRt").querySelector('[value="auto"]').textContent=mac?"自动（Mac 使用 easyCC 虚拟机）":"自动";
@@ -2049,7 +2086,7 @@ async function loadSystem(){
   $("sRt").querySelector('[value="docker"]').textContent=mac?"Docker / OrbStack":"Docker";
   $("sRt").value=SYS.runtimeSetting;$("sRtNow").textContent=SYS.runtime||"未找到";$("sRtState").innerHTML=SYS.runtimeError?'<span class="c-warn">需要设置</span>':'<span class="c-ok">正常</span>';
   document.querySelectorAll("#sArch button").forEach(b=>b.classList.toggle("on",b.dataset.v===SYS.arch));
-  $("sImg").innerHTML=SYS.image?'<span class="c-ok">已构建 easycc:latest</span>':'<span class="c-warn">还没有构建</span>';
+  paintImage();
   $("sData").textContent=SYS.dataDir;$("sHost").textContent=SYS.host;$("sImgUrl").value=SYS.imageURL||"";$("sImgSha").value=SYS.imageSHA256||"";$("sElastic").checked=SYS.elastic!==false;$("sSleep").value=String(SYS.autoSleep??30);$("sTele").checked=SYS.telemetry!==false;
   $("bmLink").href="javascript:location.href='"+location.origin+"/open?url='+encodeURIComponent(location.href)";
   return SYS;
@@ -2061,7 +2098,16 @@ $("sRt").onchange=async()=>{const r=await api("/api/settings",{runtime:$("sRt").
 document.querySelectorAll("#sArch button").forEach(b=>b.onclick=async()=>{await api("/api/settings",{arch:b.dataset.v});toast("已保存，重新构建镜像后生效");loadSystem()});
 async function saveImgSrc(){const r=await api("/api/settings",{imageURL:$("sImgUrl").value.trim(),imageSHA256:$("sImgSha").value.trim()});toast(r.message||"已保存");loadSystem()}
 async function pullImage(){const r=await api("/api/image/pull",{});if(!r.ok){toast(r.message);go("settings");return}toast("开始下载环境镜像");showLog(r.job);pollFast()}
-async function buildImage(){if(!confirm(SYS.wsl?"准备环境镜像？首次下载约 803 MiB，可在任务中查看进度或取消下载。":"开始构建环境镜像？首次约 5–15 分钟，可以在「任务」里看进度。"))return;const r=await api("/api/build",{});toast("正在准备镜像，已有任务会复用");showLog(r.job);pollFast()}
+async function buildImage(manual=false){
+  const job=imageJob();
+  if(job){showLog(job.id);return}
+  const rebuild=manual&&SYS.runtime==="vm"&&SYS.image===true;
+  const prompt=rebuild?"重新导入默认底包并替换当前 easycc:latest 镜像？":SYS.runtime==="vm"?"先检查已有镜像，缺失时再准备约 803 MiB 的底包。可在任务中查看进度或取消下载。":SYS.wsl?"准备环境镜像？首次下载约 803 MiB，可在任务中查看进度或取消下载。":"开始构建环境镜像？可以在任务中查看进度。";
+  if(!confirm(prompt))return;
+  const r=await api("/api/build",{rebuild});
+  if(!r.ok){toast(r.message);return}
+  showLog(r.job);pollFast();loadJobs().catch(()=>{});
+}
 
 /* ---------- 存储 ---------- */
 const ST_COLORS={sys:"var(--cyan)",home:"var(--green)",img:"var(--violet)",cache:"var(--amber)",vm:"var(--blue)",other:"var(--dim)"};
