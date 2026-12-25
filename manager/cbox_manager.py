@@ -1581,9 +1581,13 @@ def start_job(kind, name="", arg=""):
     with _jobs_lock:
         if updates.RELOADING:
             raise RuntimeError("正在切换版本")
-        if kind == "runtime-setup":
+        if kind in ("runtime-setup", "build", "image-pull"):
             for other in _jobs.values():
                 if other["kind"] == kind and other["state"] in ("queued", "running"):
+                    return other["id"]
+        if kind == "build" and IS_WSL:
+            for other in _jobs.values():
+                if other.get("preparingImage") and not other.get("cancelRequested"):
                     return other["id"]
         _jobs[jid] = job
         # 只留最近 60 个
@@ -1601,12 +1605,151 @@ def _emit(job, line):
         del job["lines"][:-400]
 
 
+_BASE_FILE = "base-amd64-0.10.0.tar.gz"
+_BASE_SIZE = 841592679
+_BASE_SHA = "60b3262d9626ac4ba1706130c42bfc84ad5c1ec43e0ad6022419926315e97b5b"
+
+
+class _DownloadCancelled(Exception):
+    pass
+
+
+def _can_cancel(job):
+    if job.get("cancelRequested"):
+        return False
+    if job["state"] == "queued":
+        return job["kind"] in ("build", "start", "restart", "image-pull")
+    return job["state"] == "running" and job.get("downloading", False)
+
+
+def cancel_job(jid):
+    with _jobs_lock:
+        job = _jobs.get(jid)
+        if not job or not _can_cancel(job):
+            return {"ok": False, "message": "当前阶段无法取消，请查看任务日志"}
+        if job["state"] == "queued":
+            job.update(state="cancelled", endedAt=time.time())
+            _emit(job, "已取消排队，未执行任务")
+        else:
+            job["cancelRequested"] = True
+            _emit(job, "正在取消下载，已下载的部分会保留")
+    return {"ok": True}
+
+
+def _base_download(job):
+    import http.client
+    import urllib.request
+    from pathlib import Path
+    folder = Path(BASE) / "_cache"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / _BASE_FILE
+    part = dest.with_suffix(".part")
+    if part.is_symlink() or dest.is_symlink():
+        raise ValueError("底包缓存路径异常，请检查 _cache 目录")
+
+    def check_cancel():
+        if job.get("cancelRequested"):
+            raise _DownloadCancelled()
+
+    def valid(path):
+        if not path.is_file() or path.stat().st_size != _BASE_SIZE:
+            return False
+        _emit(job, "正在校验底包 SHA-256…")
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1048576), b""):
+                check_cancel()
+                h.update(chunk)
+        return h.hexdigest() == _BASE_SHA
+
+    if valid(dest):
+        return dest
+    for attempt in range(3):
+        check_cancel()
+        offset = part.stat().st_size if part.exists() else 0
+        if offset > _BASE_SIZE:
+            part.unlink()
+            offset = 0
+        if offset < _BASE_SIZE:
+            headers = {"Range": "bytes=%d-" % offset} if offset else {}
+            url = "https://easycc.betac.cn/releases/" + _BASE_FILE
+            _emit(job, "正在连接下载服务器，已缓存 %.1f / %.1f MiB" % (offset / 1048576, _BASE_SIZE / 1048576))
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as response:
+                    if response.status == 200:
+                        offset = 0
+                    elif response.status != 206 or response.headers.get("Content-Range") != "bytes %d-%d/%d" % (offset, _BASE_SIZE-1, _BASE_SIZE):
+                        raise ValueError("下载服务器返回的文件范围异常")
+                    check_cancel()
+                    got = offset
+                    start = last = time.monotonic()
+                    with part.open("ab" if offset else "wb") as out:
+                        while got < _BASE_SIZE:
+                            check_cancel()
+                            chunk = response.read1(min(262144, _BASE_SIZE - got))
+                            check_cancel()
+                            if not chunk:
+                                raise ConnectionError("下载中断")
+                            out.write(chunk)
+                            got += len(chunk)
+                            now = time.monotonic()
+                            if now - last >= 1 or got == _BASE_SIZE or "progress" not in job:
+                                last = now
+                                speed = (got - offset) / max(now - start, .01) / 1048576
+                                job["progress"] = int(got * 100 / _BASE_SIZE)
+                                _emit(job, "下载底包 %d%% · %.1f / %.1f MiB · %.2f MiB/s" %
+                                      (job["progress"], got / 1048576, _BASE_SIZE / 1048576, speed))
+            except (OSError, http.client.HTTPException) as exc:
+                check_cancel()
+                if attempt == 2 or isinstance(exc, OSError) and exc.errno == 28:
+                    raise
+                _emit(job, "下载中断，正在断点续传（%d/2）" % (attempt + 1))
+                time.sleep(1)
+                continue
+        if valid(part):
+            part.replace(dest)
+            return dest
+        part.unlink(missing_ok=True)
+        _emit(job, "底包校验失败，已清除损坏的缓存")
+    raise ValueError("环境底包完整性校验失败，未导入")
+
+
+def _wsl_image(job):
+    _emit(job, "正在检查 Windows 内置 Docker 和环境镜像…")
+    cmd = rt_bin()
+    if subprocess.run([cmd, "info"], capture_output=True, timeout=20).returncode:
+        raise RuntimeError("内置 Docker 未就绪，请在运行时设置中重新检测")
+    if job["kind"] != "build" and not subprocess.run(
+            [cmd, "image", "inspect", "easycc:latest"], capture_output=True, timeout=15).returncode:
+        return
+    with _jobs_lock:
+        job["downloading"] = True
+    try:
+        path = _base_download(job)
+    finally:
+        with _jobs_lock:
+            job["downloading"] = False
+            if job.get("cancelRequested"):
+                raise _DownloadCancelled()
+    _emit(job, "底包校验通过，正在导入 Docker，解压期间请勿退出…")
+    args = [cmd, "import", "--platform", "linux/amd64", "--change",
+            "ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 DISPLAY=:1", "--change", "WORKDIR /projects",
+            str(path), "easycc:latest"]
+    if _setup_command(job, args, 900):
+        raise RuntimeError("导入环境镜像失败，已保留校验过的底包")
+    _emit(job, "环境镜像已就绪")
+
+
 def _run_job(job):
     heavy = job["kind"] in ("runtime-setup", "start", "restart", "build", "project", "image-pull", "storage-move", "storage-clean") or (job["kind"] == "open-url" and ("easycc-" + job["env"]) not in running_names()[0])
+    job["heavy"] = heavy
     if heavy:
         _queue_lock.acquire()
     try:
-        job["state"] = "running"
+        with _jobs_lock:
+            if job.get("state") == "cancelled":
+                return
+            job["state"] = "running"
         if job["kind"] == "runtime-setup":
             job["code"] = _setup_runtime(job)
             return
@@ -1624,6 +1767,15 @@ def _run_job(job):
         if job["kind"] == "image-pull":
             job["code"] = _pull_image(job)
             return
+        if IS_WSL and heavy and job["kind"] in ("start", "restart", "open-url", "build") and runtime() == "docker":
+            job["preparingImage"] = True
+            try:
+                _wsl_image(job)
+            finally:
+                job["preparingImage"] = False
+            if job["kind"] == "build":
+                job["code"] = 0
+                return
         if job["kind"] in ("start", "restart", "open-url") and runtime() == "vm" and not vm_ensure_image(job):
             job["code"] = 1
             return
@@ -1666,14 +1818,18 @@ def _run_job(job):
         if job["kind"] in ("start", "restart") and job["code"] == 0:
             save_profile(job["env"], {"lastOpened": int(time.time())})
             refresh_exit(job["env"])
+    except _DownloadCancelled:
+        job["state"] = "cancelled"
+        _emit(job, "下载已取消，再次启动可继续下载")
     except Exception as exc:  # noqa: BLE001
         _emit(job, "出错：%s" % exc)
         if job["kind"] == "runtime-setup":
             job["message"] = "运行时准备失败。请查看日志后重试。"
         job["code"] = 1
     finally:
-        job["state"] = "done" if job["code"] == 0 else "failed"
-        job["endedAt"] = time.time()
+        if job.get("state") != "cancelled":
+            job["state"] = "done" if job["code"] == 0 else "failed"
+        job["endedAt"] = job.get("endedAt") or time.time()
         _state_cache["t"] = 0
         if heavy:
             _queue_lock.release()
@@ -1776,14 +1932,23 @@ def refresh_exit(name):
 def jobs_payload():
     with _jobs_lock:
         js = sorted(_jobs.values(), key=lambda j: j["createdAt"], reverse=True)[:30]
-        return [{"id": j["id"], "kind": j["kind"], "env": j["env"], "title": j["title"], "state": j["state"], "code": j["code"],
+        return [{"id": j["id"], "kind": j["kind"], "env": j["env"], "title": j["title"],
+                 "canCancel": _can_cancel(j), "progress": j.get("progress"), "state": j["state"], "code": j["code"],
                  "createdAt": j["createdAt"], "endedAt": j["endedAt"], "last": j["lines"][-1] if j["lines"] else ""} for j in js]
 
 
 def job_detail(jid):
     with _jobs_lock:
         j = _jobs.get(jid)
-        return dict(j, lines=list(j["lines"])) if j else None
+        if not j:
+            return None
+        result = dict(j, lines=list(j["lines"]), canCancel=_can_cancel(j))
+        if j["state"] == "queued":
+            current = next((v for v in _jobs.values() if v["state"] == "running" and v.get("heavy")), None)
+            if current:
+                result["lines"] = ["正在等待「%s」完成" % current["title"]] + current["lines"][-1:]
+                result["progress"] = current.get("progress")
+        return result
 
 
 # ---------------- 代理库与检测（在本机直接按协议握手）----------------
@@ -1942,6 +2107,32 @@ def download_speed(px):
     return ms, round(got * 8 / max(0.001, time.monotonic() - start) / 1e6, 2)
 
 
+def _verify_https(route):
+    import ssl
+    sock, latency = _tunnel(route, "1.1.1.1", 443, timeout=7)
+    with sock, ssl.create_default_context().wrap_socket(sock, server_hostname="1.1.1.1"):
+        return latency
+
+
+def test_relay(key):
+    """Verify a single independent relay. Never accept a destination or landing credentials."""
+    if not isinstance(key, str):
+        return {"ok": False, "message": cbox_clash.MISSING}
+    try:
+        host = cbox_clash.reference(key)["host"]
+        with cbox_clash.activate(host, diagnose=True) as (relay, worker):
+            if not worker or not relay:
+                return {"ok": False, "message": cbox_clash.MISSING}
+            start = time.monotonic()
+            try:
+                _verify_https(relay)
+            except (OSError, ValueError):
+                return {"ok": False, "message": worker.relay_error or "中转未通过 HTTPS 验证"}
+            return {"ok": True, "latency": int((time.monotonic() - start) * 1000)}
+    except (OSError, ValueError):
+        return {"ok": False, "message": "独立节点不可用，请刷新节点"}
+
+
 def check_proxy(px, verify_tls=False):
     try:
         with cbox_clash.activate((px.get("relay") or {}).get("host"), diagnose=True) as (relay, worker):
@@ -1955,11 +2146,8 @@ def check_proxy(px, verify_tls=False):
                 # Verify HTTPS over the same full chain, never via a direct connection.
                 if not result["ok"] and (worker and worker.relay_error or "用户名或密码错误" in result["error"]):
                     return result
-                import ssl
                 try:
-                    sock, latency = _tunnel(px, "1.1.1.1", 443, timeout=7)
-                    with sock, ssl.create_default_context().wrap_socket(sock, server_hostname="1.1.1.1"):
-                        pass
+                    latency = _verify_https(px)
                     if not result["ok"]:
                         result.update(ok=True, error="", latency=latency, ip="出口未知",
                                       country="", countryName="", city="", timezone="", isp="")
@@ -2490,7 +2678,7 @@ def system_info():
             image = subprocess.run([rt_bin(rt), "image", "inspect", "easycc:latest"], capture_output=True, timeout=10).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             pass
-    return {"setup": runtime_plan(rt, err), "runtime": "演示模式" if FAKE else rt, "runtimeSetting": settings().get("runtime", "auto"), "runtimeError": err, "image": image,
+    return {"wsl": IS_WSL, "setup": runtime_plan(rt, err), "runtime": "演示模式" if FAKE else rt, "runtimeSetting": settings().get("runtime", "auto"), "runtimeError": err, "image": image,
             "arch": settings().get("arch", "amd64"), "host": platform.platform(), "machine": platform.machine(), "dataDir": BASE,
             "available": [r for r in ("container", "docker", "podman") if shutil.which(r) or FAKE] + (["vm"] if app_vm() else []), "fake": FAKE,
             "port": settings().get("port"), "imageURL": settings().get("imageURL", ""), "imageSHA256": settings().get("imageSHA256", ""),
@@ -3428,12 +3616,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"ok": False, "message": "请先解除其他节点对该中转的引用"})
                 save_proxies([p for p in lst if p["id"] not in ids])
             return self.send(200, {"ok": True, "message": "已删除 %d 个代理" % len(ids)})
+        if path == "/api/proxies/test-relay":
+            return self.send(200, test_relay(b.get("relayId")))
         if path == "/api/proxies/test-edit":
             return self.send(200, test_proxy_edit(b))
         if path == "/api/proxies/update":
             return self.send(200, update_proxy(b))
         if path == "/api/pick-folder":
             return self.send(200, pick_folder(b.get("start", ""), str(b.get("title") or "选择项目目录")[:40]))
+        cancel = re.fullmatch(r"/api/jobs/([0-9a-f]{10})/cancel", path)
+        if cancel:
+            return self.send(200, cancel_job(cancel.group(1)))
         if path == "/api/build":
             return self.send(200, {"ok": True, "job": start_job("build")})
         if path == "/api/image/pull":

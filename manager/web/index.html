@@ -888,8 +888,9 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
       <div class="f"><label>服务器地址</label><input class="in" id="pxHost"></div><div class="f"><label>端口</label><input class="in" id="pxPort" inputmode="numeric" maxlength="5"></div></div>
     <div class="g2"><div class="f"><label>用户名</label><input class="in" id="pxUser" autocomplete="off"></div><div class="f"><label>密码</label><input class="in" type="password" autocomplete="new-password" id="pxPass"></div></div>
     <label class="row"><input class="cb" id="pxClear" type="checkbox" onchange="$('pxPass').disabled=this.checked">清除已保存的密码</label>
-    <div class="f" style="margin-top:14px"><div class="row"><label for="pxRelay">链式代理 · 上游中转</label><span class="spacer"></span><button type="button" class="btn sm" id="pxRefresh">刷新节点</button></div><select class="in" id="pxRelay"></select>
+    <div class="f" style="margin-top:14px"><div class="row"><label for="pxRelay">链式代理 · 上游中转</label><span class="spacer"></span><button type="button" class="btn sm" id="pxFind" style="display:none" title="先检查所选节点，再尝试其他节点，最多 5 个。仅通过中转验证 HTTPS，不发送落地账号或密码。">查找可用中转</button><button type="button" class="btn sm" id="pxRefresh">刷新节点</button></div><select class="in" id="pxRelay"></select>
     <p class="help" id="pxRelayHint"></p>
+    <div class="c-warn" id="pxExpired" hidden></div>
     <div id="pxInstallBox" hidden>
       <button type="button" class="btn sm" id="pxInstall">安装独立中转组件（24 MB）</button>
       <span class="help" id="pxInstallStatus" role="status"></span>
@@ -914,8 +915,8 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
 
 <!-- ===== 弹窗：任务日志 ===== -->
 <div class="modal" id="mLog" style="width:760px">
-  <div class="dh"><h2 id="logTitle">任务日志</h2><span id="logState"></span><span class="spacer"></span><button class="ib" onclick="closeAll()">✕</button></div>
-  <div class="dbody"><div class="log" id="logBody"></div></div>
+  <div class="dh"><h2 id="logTitle">任务日志</h2><span id="logState"></span><span class="spacer"></span><button class="btn sm" id="logCancel" style="display:none">取消任务</button><button class="ib" onclick="closeAll()">✕</button></div>
+  <div class="dbody"><progress id="logProgress" max="100" hidden aria-label="底包下载进度" style="width:100%;height:10px;margin-bottom:10px;accent-color:var(--blue)"></progress><div class="log" id="logBody"></div></div>
 </div>
 
 <!-- ===== 弹窗：复制环境 ===== -->
@@ -1159,7 +1160,7 @@ async function loadEnvs(){
     banner.push(`<div class="banner">${message}<span class="spacer"></span><button class="btn sm pri" onclick="showRuntime()">${preparing?"查看进度":"运行时引导"}</button></div>`);
   }
   else if(SYS.image===false)banner.push(SYS.imageURL?`<div class="banner">还没有环境镜像，先下载一次（之后所有环境共用）。<span class="spacer"></span><button class="btn sm pri" onclick="pullImage()">下载环境镜像</button></div>`
-    :`<div class="banner">还没有环境镜像，第一次启动环境时会自动在本机构建（15–30 分钟）。<span class="spacer"></span><button class="btn sm" onclick="buildImage()">现在构建</button></div>`);
+    :`<div class="banner">${SYS.wsl?"首次启动会自动下载并校验约 803 MiB 的环境底包，可在任务中查看进度。":"还没有环境镜像，第一次启动环境时会自动在本机构建（15–30 分钟）。"}<span class="spacer"></span><button class="btn sm" onclick="buildImage()">现在构建</button></div>`);
   $("envBanner").innerHTML=banner.join("");
   return ENVS;
 }
@@ -1368,7 +1369,7 @@ async function openEditor(env){
   $("eUDP").checked=!!(env&&env.udp);syncUdp();$("testRes").innerHTML="";renderPick();dtab("base");
   $("mask").classList.add("on");$("drawer").classList.add("on");setTimeout(()=>(env?$("eGroup"):$("eName")).focus(),250);
 }
-function closeAll(){pxSession++;clearTimeout(pxExpiry);$("nodesUrl").value="";$("nodesFile").value="";$("nativePass").textContent="";$("pxPass").value="";$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
+function closeAll(){logJob="";pxSession++;clearTimeout(pxExpiry);$("nodesUrl").value="";$("nodesFile").value="";$("nativePass").textContent="";$("pxPass").value="";$("mask").classList.remove("on");$("drawer").classList.remove("on");document.querySelectorAll(".modal").forEach(m=>m.classList.remove("on"));clearInterval(logTimer);logTimer=null}
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeAll()});
 function drawerProxy(){return pMode==="offline"?{offline:true,udp:false,relay:""}:pMode==="lib"?{proxyId:pPicked}:{proxy:{type:eType,host:$("eHost").value.trim(),port:$("ePort").value.trim(),user:$("eUser").value,pass:$("ePass").value}}}
 function renderTest(r){
@@ -1452,7 +1453,7 @@ async function doOpenUrl(){
   pollFast();
   for(let i=0;i<240;i++){await new Promise(x=>setTimeout(x,1000));const j=await api("/api/jobs/"+r.job);
     if(j.state==="done"){const e2=(await loadEnvs()).find(e=>e.name===oPicked);if(win&&e2)win.location=e2.desktopURL;closeAll();toast("已在 "+oPicked+" 的浏览器中打开");break}
-    if(j.state==="failed"){$("oMsg").innerHTML=`<span class="c-bad">打开失败：${esc(j.lines.slice(-1)[0]||"")}</span>`;if(win)win.close();break}}
+    if(j.state==="failed"||j.state==="cancelled"){$("oMsg").innerHTML=`<span class="c-bad">打开失败：${esc(j.lines.slice(-1)[0]||"")}</span>`;if(win)win.close();break}}
   b.disabled=false;
 }
 document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.id==="oUrl")doOpenUrl()});
@@ -1608,6 +1609,9 @@ let pxSession=0,pxExpiry;
 function editProxy(p){
   const select=$("pxRelay"),hint=$("pxRelayHint"),independent=id=>id?.startsWith("clash:");
   let nodes=[],nodeError="",needsCore=false;
+  const find=$("pxFind"),expired=$("pxExpired");
+  let selected=new Set(),verified="";
+  find.style.display="none";busyButton(find,false);expired.hidden=true;
   const install=$("pxInstall"),installStatus=$("pxInstallStatus");
   $("pxInstallBox").hidden=true;busyButton(install,false);installStatus.textContent="";
   function relayChoices(id){
@@ -1618,7 +1622,9 @@ function editProxy(p){
       items.forEach(x=>opt.append(new Option(label(x),x.id)));select.append(opt);
     }
     select.replaceChildren(new Option("不使用中转",""));
-    group("Clash 独立节点 · 不切换电脑线路",nodes,x=>x.name+" · "+x.type.toUpperCase());
+    const nodeLabel=x=>x.name+" · "+x.type.toUpperCase();
+    group("Clash 订阅中已选的节点",nodes.filter(n=>selected.has(n.id)),nodeLabel);
+    group("Clash 独立节点 · 不切换电脑线路",nodes.filter(n=>!selected.has(n.id)),nodeLabel);
     group("代理库",library,x=>(x.name||x.host)+" · "+x.type+" "+x.host+":"+x.port+(x.name==="本机 Clash"?"（跟随电脑）":""));
     if(id && ![...select.options].some(x=>x.value===id)){
       select.append(new Option((p.relayName||"原中转")+"（暂不可用）",id));
@@ -1649,9 +1655,13 @@ function editProxy(p){
       const r=await api("/api/proxies/clash-nodes");
       if(session!==pxSession)return;
       needsCore=!!r.needsCore;$("pxInstallBox").hidden=!needsCore;
-      nodes=r.nodes||[];nodeError=r.message||"";relayChoices(select.value);
+      nodes=r.nodes||[];nodeError=r.message||"";selected=new Set(r.selected||[]);
+      find.style.display=nodes.length&&!needsCore&&Array.isArray(r.selected)?"":"none";
+      expired.hidden=!r.expiredAt;
+      if(r.expiredAt)expired.textContent="Clash 记录的订阅到期日为 "+new Date(r.expiredAt*1000).toLocaleDateString()+"，请在 Clash 中更新订阅后刷新节点。";
+      relayChoices(select.value);
     }catch{
-      if(session===pxSession){nodes=[];nodeError="读取本地 Clash 节点失败";relayChoices(select.value)}
+      if(session===pxSession){find.style.display="none";expired.hidden=true;nodes=[];nodeError="读取本地 Clash 节点失败";relayChoices(select.value)}
     }finally{if(session===pxSession)busyButton(refresh,false)}
   }
   install.onclick=async()=>{
@@ -1675,7 +1685,7 @@ function editProxy(p){
     }catch{if(session===pxSession)installStatus.textContent="网络连接中断，请刷新节点或重试。"}
     finally{clearInterval(timer);if(session===pxSession){busyButton(install,false);refresh.disabled=false}}
   };
-  refresh.onclick=()=>{invalidate();loadNodes()};
+  refresh.onclick=()=>{verified="";invalidate();loadNodes()};
   loadNodes();
   select.onchange=explainRelay;
   function feedback(text,style="c-mute"){status.className=style;status.textContent=text}
@@ -1693,21 +1703,57 @@ function editProxy(p){
     keys.forEach(k=>data[k]=field(k).value.trim());
     data.udp=udp.checked;return data;
   }
+  find.onclick=async()=>{
+    if(find.disabled||test.disabled||refresh.disabled||needsCore)return;
+    invalidate();const current=revision;
+    const first=select.value,valid=()=>session===pxSession&&revision===current;
+    const rank=n=>n.id===first?0:selected.has(n.id)?1:2;
+    const list=[...nodes].sort((a,b)=>rank(a)-rank(b)).slice(0,5);
+    verified="";busyButton(find,true);test.disabled=true;refresh.disabled=true;
+    let done=0,match=null,reason="",complete;
+    const matched=new Promise(resolve=>{complete=resolve});
+    const progress=()=>feedback(`正在验证中转 HTTPS · ${done}/${list.length} · 不发送落地账号或密码`);
+    progress();
+    async function probe(once=false){
+      while(valid()&&!match&&queue.length){
+        const n=queue.shift();
+        let result;
+        try{result=await api("/api/proxies/test-relay",{relayId:n.id})}
+        catch{result={ok:false,message:"无法连接本机服务"}}
+        if(!valid()||match)return;
+        done++;
+        if(result.ok){match=n;verified=n.id;select.value=n.id;explainRelay();invalidate();
+          complete();feedback(`中转 HTTPS 已通过 · ${result.latency} ms · 请点「测试连接」验证落地代理。`,"c-ok");
+          return;
+        }
+        if(n===list[0])reason=result.message;
+        progress();if(once)return;
+      }
+    }
+    const queue=[...list];
+    try{
+      await probe(true);
+      if(valid()&&!match)await Promise.race([matched,Promise.all([probe(),probe()])]);
+      if(valid()&&!match)feedback(`${done} 个中转均未通过 HTTPS 测试，未更换节点。${reason||""}`,"c-bad");
+    }finally{
+      if(session===pxSession){busyButton(find,false);test.disabled=false;refresh.disabled=false}
+    }
+  };
   test.onclick=async()=>{
     if(test.disabled)return;
     if(needsCore&&independent(select.value)){feedback("请先安装独立中转组件。","c-warn");return}
     invalidate();const current=revision;
-    busyButton(test,true);feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
+    busyButton(test,true);find.disabled=true;feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
     try{
       const r=await api("/api/proxies/test-edit",draft());
       if(session!==pxSession||current!==revision)return;
-      if(!r.ok){feedback(r.message||"测试失败","c-bad");return}
+      if(!r.ok){feedback((verified&&verified===select.value?"中转单测通过，整条链路失败 · ":"")+(r.message||"测试失败"),"c-bad");return}
       const c=r.check;
       feedback(["测试通过",c.udp?"TCP + UDP":"TCP",c.ip,c.country,c.latency+" ms",c.mbps!=null?c.mbps+" Mbps":"测速未完成"].filter(Boolean).join(" · "),"c-ok");
       token=r.testToken;save.disabled=false;
       pxExpiry=setTimeout(()=>{if(session===pxSession){invalidate();feedback("测试已过期，请重新测试。")}},300000);
     }catch{if(session===pxSession&&current===revision)feedback("测试失败，请重试。","c-bad")}
-    finally{if(session===pxSession)busyButton(test,false)}
+    finally{if(session===pxSession){busyButton(test,false);find.disabled=false}}
   };
   save.onclick=async()=>{
     if(!token||save.disabled)return;
@@ -1765,21 +1811,61 @@ function openModal(id){$("mask").classList.add("on");$(id).classList.add("on")}
 
 /* ---------- 任务 ---------- */
 async function loadJobs(){
-  const r=await api("/api/jobs");JOBS=r.jobs;const act=JOBS.filter(j=>j.state==="running"||j.state==="queued").length;
+  const r=await api("/api/jobs");
+  const finished=r.jobs.some(j=>j.state==="done"&&["start","restart","build","image-pull","open-url"].includes(j.kind)
+    &&JOBS.some(old=>old.id===j.id&&["queued","running"].includes(old.state)));
+  if(finished&&SYS.image===false)loadSystem().then(loadEnvs).catch(()=>{});
+  JOBS=r.jobs;const act=JOBS.filter(j=>j.state==="running"||j.state==="queued").length;
   $("cJob").textContent=act||JOBS.length;$("cJob").classList.toggle("hot",!!act);
   $("jobRows").innerHTML=JOBS.length?JOBS.map(j=>`<div class="jrow" data-id="${j.id}">
-    <span>${j.state==="running"?'<span class="spin"></span>':j.state==="queued"?'<span class="c-mute">◷</span>':j.state==="done"?'<span class="c-ok">✓</span>':'<span class="c-bad">✗</span>'}</span>
+    <span>${j.state==="running"?'<span class="spin"></span>':j.state==="queued"?'<span class="c-mute">◷</span>':j.state==="done"?'<span class="c-ok">✓</span>':j.state==="cancelled"?'<span class="c-mute">−</span>':'<span class="c-bad">✗</span>'}</span>
     <b>${esc(j.title)}</b><span class="sub2" style="max-width:none">${esc(j.last)}</span>
     <span class="time">${new Date(j.createdAt*1000).toLocaleTimeString()}</span>
-    <span class="time">${j.endedAt?Math.round(j.endedAt-j.createdAt)+" 秒":j.state==="queued"?"排队中":"进行中"}</span></div>`).join(""):'<div class="empty">还没有任务</div>';
+    ${j.canCancel?'<button class="btn sm" data-cancel>取消</button>':`<span class="time">${j.state==="cancelled"?"已取消":j.endedAt?Math.round(j.endedAt-j.createdAt)+" 秒":j.state==="queued"?"排队中":"进行中"}</span>`}</div>`).join(""):'<div class="empty">还没有任务</div>';
   return act;
 }
-$("jobRows").onclick=e=>{const r=e.target.closest(".jrow");if(r)showLog(r.dataset.id)};
-async function showLog(id){logJob=id;openModal("mLog");const f=async()=>{const j=await api("/api/jobs/"+id);if(!j||j.error)return;
-  $("logTitle").textContent=j.title;$("logState").innerHTML=j.state==="running"?'<span class="spin"></span>':j.state==="done"?'<span class="c-ok">完成</span>':j.state==="failed"?'<span class="c-bad">失败</span>':'<span class="c-mute">排队中</span>';
-  const el=$("logBody"),atEnd=el.scrollTop+el.clientHeight>=el.scrollHeight-20;el.textContent=j.lines.join("\n")||"等待输出…";if(atEnd)el.scrollTop=el.scrollHeight;
-  if(j.state==="done"||j.state==="failed"){clearInterval(logTimer);logTimer=null}};
-  await f();clearInterval(logTimer);logTimer=setInterval(f,1000)}
+async function cancelJob(id,button){
+  if(!id||button.disabled)return;
+  button.disabled=true;
+  try{
+    const r=await api("/api/jobs/"+id+"/cancel",{});
+    toast(r.ok?"已提交取消请求":r.message);
+    await loadJobs();pollFast();
+  }catch{toast("取消失败，请重新查看任务状态")}
+  finally{button.disabled=false}
+}
+$("jobRows").onclick=e=>{
+  const row=e.target.closest(".jrow");if(!row)return;
+  const button=e.target.closest("[data-cancel]");
+  if(button)cancelJob(row.dataset.id,button);else showLog(row.dataset.id);
+};
+$("logCancel").onclick=()=>cancelJob(logJob,$("logCancel"));
+async function showLog(id){
+  clearTimeout(logTimer);logJob=id;openModal("mLog");
+  const el=$("logBody"),bar=$("logProgress"),cancel=$("logCancel");
+  bar.hidden=true;cancel.style.display="none";el.textContent="正在读取任务…";
+  $("logTitle").textContent="任务日志";$("logState").textContent="";
+  const tick=async()=>{
+    let j;
+    try{j=await api("/api/jobs/"+id)}
+    catch{if(logJob===id){$("logState").textContent="正在重连…";logTimer=setTimeout(tick,1500)}return}
+    if(logJob!==id)return;
+    if(!j||j.error){el.textContent="未找到该任务，请刷新任务列表";return}
+    const active=j.state==="queued"||j.state==="running";
+    $("logTitle").textContent=j.title;
+    $("logState").textContent=({queued:"排队中",running:"进行中",done:"完成",failed:"失败",cancelled:"已取消"})[j.state];
+    cancel.style.display=j.canCancel?"":"none";
+    cancel.textContent=j.state==="queued"?"取消排队":"取消下载";
+    bar.hidden=j.progress==null||!active;
+    if(!bar.hidden)bar.value=j.progress;
+    const atEnd=el.scrollTop+el.clientHeight>=el.scrollHeight-20;
+    el.textContent=j.lines.join("\n")||(j.state==="queued"?"等待上一条任务完成…":"正在准备任务…");
+    if(atEnd)el.scrollTop=el.scrollHeight;
+    if(active)logTimer=setTimeout(tick,1000);
+    else{loadJobs().catch(()=>{});loadEnvs().catch(()=>{})}
+  };
+  await tick();
+}
 
 /* ---------- 设置 ---------- */
 let hotOffer=null,hotBusy=false;
@@ -1851,7 +1937,7 @@ $("sRt").onchange=async()=>{const r=await api("/api/settings",{runtime:$("sRt").
 document.querySelectorAll("#sArch button").forEach(b=>b.onclick=async()=>{await api("/api/settings",{arch:b.dataset.v});toast("已保存，重新构建镜像后生效");loadSystem()});
 async function saveImgSrc(){const r=await api("/api/settings",{imageURL:$("sImgUrl").value.trim(),imageSHA256:$("sImgSha").value.trim()});toast(r.message||"已保存");loadSystem()}
 async function pullImage(){const r=await api("/api/image/pull",{});if(!r.ok){toast(r.message);go("settings");return}toast("开始下载环境镜像");showLog(r.job);pollFast()}
-async function buildImage(){if(!confirm("开始构建环境镜像？首次约 5–15 分钟，可以在「任务」里看进度。"))return;const r=await api("/api/build",{});toast("已开始构建");showLog(r.job);pollFast()}
+async function buildImage(){if(!confirm(SYS.wsl?"准备环境镜像？首次下载约 803 MiB，可在任务中查看进度或取消下载。":"开始构建环境镜像？首次约 5–15 分钟，可以在「任务」里看进度。"))return;const r=await api("/api/build",{});toast("正在准备镜像，已有任务会复用");showLog(r.job);pollFast()}
 
 /* ---------- 存储 ---------- */
 const ST_COLORS={sys:"var(--cyan)",home:"var(--green)",img:"var(--violet)",cache:"var(--amber)",vm:"var(--blue)",other:"var(--dim)"};

@@ -105,6 +105,56 @@ class WindowsClashTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertNotIn("example.invalid", json.dumps(result))
 
+    def test_saved_choice_and_expiry_are_scoped_to_current_subscription(self):
+        self.file.write_text(self.data)
+        index = self.directory / "profiles.yaml"
+        index.write_text("""current: active
+items:
+- uid: other
+  selected: [{now: hidden}]
+- uid: active
+  url: https://private.invalid
+  selected: [{name: private, now: 节点}, {now: unmatched}]
+  extra: {expire: 1750000000}
+""")
+        result = clash.options()
+        self.assertEqual(result["selected"], [result["nodes"][0]["id"]])
+        self.assertEqual(result["expiredAt"], 1750000000)
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("unmatched", str(result))
+        index.write_text("current: active\nitems: [{uid: active, extra: {expire: 0}}]")
+        self.assertNotIn("expiredAt", clash.options())
+        self.assertFalse(clash.options()["selected"])
+
+    def test_legacy_launcher_keeps_single_node_and_concurrent_tcp(self):
+        import os
+        import subprocess
+        root = clash._component_dir()
+        root.mkdir(parents=True)
+        cfg = clash.config(dict(name="example"), 1080, "a", "b")
+        self.assertTrue(cfg.pop("tcp-concurrent"))
+        path = self.directory / "test.json"
+        path.write_text(json.dumps(cfg))
+        (root / "mihomo").write_text('#!/bin/sh\ntest "$QUIC_GO_DISABLE_GSO" = 1 && test "$QUIC_GO_DISABLE_ECN" = 1\n')
+        os.chmod(root / "mihomo", 0o700)
+        subprocess.run([clash._legacy_bin(root) / "mihomo", "-f", path], check=True)
+        self.assertEqual(json.loads(path.read_text()), dict(cfg, **{"tcp-concurrent": True}))
+
+    def test_windows_resolver_settings_only_for_node(self):
+        self.file.write_text(self.data + """dns:
+  enable: true
+  listen: 0.0.0.0:53
+  enhanced-mode: fake-ip
+  nameserver: [8.8.8.8]
+  proxy-server-nameserver: [https://dns.example.org/dns-query, 1.1.1.1, 127.0.0.1, 'tls://server.invalid#other', 'https://user:token@host/dns-query']
+""")
+        cfg = clash.config(next(iter(clash.nodes().values())), 1080, "a", "b")
+        self.assertEqual(cfg["dns"]["proxy-server-nameserver"], ["https://dns.example.org/dns-query", "1.1.1.1"])
+        self.assertNotIn("listen", cfg["dns"])
+        self.assertEqual(cfg["dns"]["nameserver"], ["system"])
+        self.assertEqual(cfg["rules"], ["MATCH,EASYCC_NODE"])
+        self.assertNotIn("token", str(cfg))
+
     def test_only_selected_profile(self):
         profiles = self.directory / "profiles"
         profiles.mkdir()
@@ -139,6 +189,26 @@ class WindowsClashTests(unittest.TestCase):
 
 
 class RelayHandshakeTests(unittest.TestCase):
+    def test_standalone_relay_test_never_issues_save_ticket(self):
+        relay = {"host":"127.0.0.1","type":"socks5","port":1090}
+        key = "clash:" + "f" * 32
+        with patch.object(clash, "activate") as activate, patch.object(manager, "_verify_https") as tls:
+            self.assertFalse(manager.test_relay("")["ok"])
+            self.assertFalse(manager.test_relay(None)["ok"])
+            activate.assert_not_called()
+            activate.return_value.__enter__.return_value = (None, None)
+            self.assertFalse(manager.test_relay(key)["ok"])
+            tls.assert_not_called()
+            activate.return_value.__enter__.return_value = (relay, unittest.mock.Mock(relay_error=""))
+            result = manager.test_relay(key)
+            self.assertTrue(result["ok"])
+            self.assertNotIn("testToken", result)
+            tls.assert_called_once_with(relay)
+            tls.side_effect = TimeoutError("sensitive")
+            result = manager.test_relay(key)
+            self.assertFalse(result["ok"])
+            self.assertNotIn("sensitive", str(result))
+
     def test_literal_address_matches_gateway(self):
         self.assertEqual(manager._socks_address("192.0.2.8"), bytes([1, 192, 0, 2, 8]))
         self.assertEqual(manager._socks_address("::1"), bytes([4]) + bytes(15) + bytes([1]))
@@ -146,7 +216,7 @@ class RelayHandshakeTests(unittest.TestCase):
 
     def test_redact_relay_errors(self):
         for code, hint in [("authentication failed", "认证失败"), ("dns resolve failed", "域名解析"),
-                           ("context deadline exceeded", "UDP"), ("x509: invalid", "证书")]:
+                           ("context deadline exceeded", "超时"), ("x509: invalid", "证书")]:
             reason = clash._diagnosis("dial EASYCC_NODE secret error: " + code, "hysteria2")
             self.assertIn(hint, reason)
             self.assertNotIn("secret", reason)

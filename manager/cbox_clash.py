@@ -3,6 +3,7 @@ import contextlib
 import gzip
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -66,14 +67,77 @@ def _legacy_link():
         tmp.unlink(missing_ok=True)
 
 
+def _node_dns():
+    """Use only the active Verge upstream resolver settings for node names.
+
+    No DNS listener, fake IP, routing rules, proxy selectors or scripts are imported.
+    """
+    try:
+        path = next(clash_dirs()) / "clash-verge.yaml"
+        dns = _load(path).get("dns")
+        if not isinstance(dns, dict) or dns.get("enable") is not True:
+            return {}
+        values = dns.get("proxy-server-nameserver") or dns.get("nameserver")
+        if not isinstance(values, list):
+            return {}
+        servers = []
+        for value in values:
+            if not isinstance(value, str) or len(value) > 256:
+                continue
+            if re.fullmatch(r"(?:https://[A-Za-z0-9.-]+(?::[0-9]+)?/dns-query|(?:tls|tcp|udp)://[A-Za-z0-9.-]+(?::[0-9]+)?|[0-9.]+)", value) is None:
+                continue
+            addr = urlsplit(value if "://" in value else "udp://" + value)
+            if not addr.hostname or addr.port == 0:
+                continue
+            try:
+                ip = ipaddress.ip_address(addr.hostname)
+            except ValueError:
+                if addr.scheme not in ("https", "tls") or "." not in addr.hostname:
+                    continue
+            else:
+                if not ip.is_global or ip.is_multicast:
+                    continue
+            servers.append(value)
+        if servers:
+            return {"enable": True, "ipv6": False, "enhanced-mode": "redir-host",
+                    "default-nameserver": ["system"], "nameserver": ["system"],
+                    "proxy-server-nameserver": servers[:4]}
+    except (OSError, ValueError, StopIteration, TypeError, RecursionError, yaml.YAMLError):
+        pass
+    return {}
+
+
 def _legacy_bin(root):
     # 0.10.5/6 forwarders clear the child environment. Apply the same WSL QUIC
     # settings at the private component entry point without changing system PATH.
     folder = root / "wsl"
     folder.mkdir(mode=0o700, exist_ok=True)
     launcher = folder / "mihomo"
-    script = ('#!/bin/sh\nexport QUIC_GO_DISABLE_GSO=1 QUIC_GO_DISABLE_ECN=1\n'
-              'exec "${0%/*}/../mihomo" "$@"\n')
+    # The legacy forwarder builds its own config before invoking this launcher.
+    # Limit address racing to the existing single-node listener.
+    script = """#!/usr/bin/python3 -I
+import json, os, sys
+from pathlib import Path
+root = Path(__file__).resolve().parent.parent
+args = sys.argv[1:]
+path = Path(args[args.index("-f")+1])
+cfg = json.loads(path.read_bytes())
+if cfg.get("rules") != ["MATCH,EASYCC_NODE"] or len(cfg["proxies"]) != 1:
+    sys.exit(1)
+cfg["tcp-concurrent"] = True
+dns = json.loads((root / "wsl" / "dns.json").read_text())
+if dns:
+    cfg["dns"] = dns
+path.write_text(json.dumps(cfg))
+os.environ.update(QUIC_GO_DISABLE_GSO="1", QUIC_GO_DISABLE_ECN="1")
+os.execv(root / "mihomo", ["mihomo", *args])
+"""
+    dns_path = folder / "dns.json"
+    settings = json.dumps(_node_dns())
+    if not dns_path.exists() or dns_path.read_text() != settings:
+        with tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False) as f:
+            f.write(settings)
+        os.replace(f.name, dns_path)
     if not launcher.exists() or launcher.read_text() != script:
         with tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False) as f:
             f.write(script)
@@ -171,7 +235,7 @@ def _load(path):
     return data
 
 
-def _active_profile(directory):
+def _profile_info(directory):
     index = directory / "profiles.yaml"
     if not index.is_file():
         return None
@@ -182,14 +246,35 @@ def _active_profile(directory):
     for item in data.get("items") or []:
         if not isinstance(item, dict) or item.get("uid") != current:
             continue
-        filename = item.get("file")
-        if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.ya?ml", filename):
-            return None
-        folder = directory / "profiles"
-        path = folder / filename
-        if not folder.is_symlink() and not path.is_symlink() and path.is_file():
-            return path
-    return None
+        return item
+
+
+def _active_profile(directory):
+    item = _profile_info(directory) or {}
+    filename = item.get("file")
+    if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.ya?ml", filename):
+        return None
+    folder = directory / "profiles"
+    path = folder / filename
+    if not folder.is_symlink() and not path.is_symlink() and path.is_file():
+        return path
+
+
+def _profile_hints():
+    # These are saved group choices, not live results of automatic URL tests.
+    # Don't expose the profile URL, quota, or any unmatched group names.
+    try:
+        directory = next(clash_dirs())
+        info = _profile_info(directory) or {}
+        choices = {item["now"] for item in info.get("selected") or []
+                   if isinstance(item, dict) and isinstance(item.get("now"), str)}
+        extra = info.get("extra")
+        expires = extra.get("expire") if isinstance(extra, dict) else None
+        if type(expires) is not int or not 0 < expires < 4102444800:
+            expires = None
+        return choices, expires
+    except (StopIteration, OSError, TypeError, ValueError, RecursionError, yaml.YAMLError):
+        return set(), None
 
 
 def config_path():
@@ -239,11 +324,17 @@ def nodes():
 def options():
     entries, message = _read_nodes()
     items = [{"id": k, "name": v["name"], "type": v["type"]} for k, v in entries.items()]
+    result = {"nodes": items, "message": message}
+    if items and os.environ.get("EASYCC_WSL") == "1":
+        selected, expires = _profile_hints()
+        result["selected"] = [item["id"] for item in items if item["name"] in selected]
+        if expires and expires <= time.time():
+            result["expiredAt"] = expires
     if items and not core():
         if os.environ.get("EASYCC_WSL") == "1":
-            return {"nodes": items, "needsCore": True, "message": "已读取 %d 个节点。首次使用请安装独立中转组件。" % len(items)}
+            return dict(result, needsCore=True, message="已读取 %d 个节点。首次使用请安装独立中转组件。" % len(items))
         return {"nodes": [], "message": "未找到本机 Mihomo 内核"}
-    return {"nodes": items, "message": message}
+    return result
 
 
 def reference(key):
@@ -253,11 +344,17 @@ def reference(key):
 
 
 def config(node, port, user, password):
-    # Deliberately exclude the user's groups, rules, listeners, DNS, API and TUN.
-    return {"mode": "rule", "allow-lan": False, "bind-address": "127.0.0.1", "ipv6": False,
+    # Do not inherit groups, rules, listeners, API or TUN.
+    result = {"mode": "rule", "allow-lan": False, "bind-address": "127.0.0.1", "ipv6": False,
+            "tcp-concurrent": os.environ.get("EASYCC_WSL") == "1",
             "socks-port": port, "authentication": [user + ":" + password],
             "skip-auth-prefixes": [], "log-level": "silent", "tun": {"enable": False},
             "proxies": [dict(node, name="EASYCC_NODE")], "rules": ["MATCH,EASYCC_NODE"]}
+    if os.environ.get("EASYCC_WSL") == "1":
+        dns = _node_dns()
+        if dns:
+            result["dns"] = dns
+    return result
 
 
 def ready(port, user, password):
@@ -284,8 +381,7 @@ def _diagnosis(line, protocol):
         (("network is unreachable", "no route to host"), "中转节点网络不可达，请检查 WSL 网络"),
         (("connection refused",), "中转连接被拒绝，请检查节点和端口"),
         (("deadline exceeded", "timeout", "timed out", "no recent network activity"),
-         "中转连接超时，请检查 WSL 的 UDP 连通性，或换用 TCP 节点测试"
-         if protocol in ("hysteria", "hysteria2", "tuic") else "中转连接超时，请检查所选节点和端口"),
+         "独立中转连接超时"),
     ):
         if any(text in detail for text in patterns):
             return protocol.upper() + " · " + reason
