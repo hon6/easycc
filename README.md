@@ -2,7 +2,7 @@
 
 给 AI 编程 Agent 用的独立环境。在你的电脑上开出互相隔离的小环境，每个环境有自己的网络出口、浏览器、时区和语言；Claude Code、Codex、Gemini CLI 等装进去就能用，代码仍然留在你自己的硬盘上。
 
-官网和下载：**https://easycc.betac.cn**（功能介绍、每个功能的用法、各平台安装包）
+**[官网与各平台下载](https://easycc.betac.cn/#download)** · [Windows x64 直连下载（0.10.5 预览版）](https://easycc.betac.cn/releases/easycc-windows-x64-0.10.5.zip) · [GitHub 0.10.5 预览版](https://github.com/hon6/easycc/releases/tag/v0.10.5)
 
 ![easyCC 客户端的环境列表](site/img/envs.webp)
 
