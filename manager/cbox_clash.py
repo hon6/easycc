@@ -900,7 +900,7 @@ def _read_warnings(proc, protocol, emit=None):
 
 
 @contextlib.contextmanager
-def activate(host, diagnose=False, *, node_doh=None):
+def activate(host, diagnose=False, *, node_doh=None, on_start=None):
     if not host or not host.endswith(SUFFIX):
         yield None, None
         return
@@ -953,6 +953,8 @@ def activate(host, diagnose=False, *, node_doh=None):
         if diagnose:
             threading.Thread(target=_read_warnings, args=(proc, node["type"], getattr(_trace_context, "sink", None)), daemon=True).start()
         try:
+            if on_start is not None:
+                on_start(proc)
             for _ in range(145 if native_enabled() else 70):
                 if proc.poll() is not None:
                     break

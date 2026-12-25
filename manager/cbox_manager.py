@@ -2355,11 +2355,12 @@ def _relay_failure(worker):
     return worker.relay_error
 
 
-def _verify_https(route, worker=None):
+def _verify_https(route, worker=None, *, fixed_target=False):
     import ssl
     context = ssl.create_default_context()
     # Match Mihomo's default TLS host, then try an IP without local DNS.
-    for target in ("www.gstatic.com", "1.1.1.1"):
+    targets = ("www.gstatic.com",) if fixed_target else ("www.gstatic.com", "1.1.1.1")
+    for target in targets:
         cbox_clash.trace("校验 HTTPS · " + target)
         start = time.monotonic()
         try:
@@ -2371,27 +2372,101 @@ def _verify_https(route, worker=None):
             if _relay_failure(worker):
                 raise
             cbox_clash.trace("HTTPS 验证失败 · " + target + " · " + cbox_clash.error_tag(exc))
-            if (target == "1.1.1.1" or isinstance(exc, ssl.SSLCertVerificationError)
+            if (target == targets[-1] or isinstance(exc, ssl.SSLCertVerificationError)
                     or "用户名或密码错误" in str(exc)):
                 raise
 
 
-def test_relay(key, node_doh=None):
-    """Verify a single independent relay. Never accept a destination or landing credentials."""
+def _landing_greeting(relay, landing):
+    """Measure just the SOCKS5 method negotiation, stopping before authentication."""
+    start = time.monotonic()
+    sock, _ = _tunnel(relay, landing["host"], landing["port"], timeout=7, is_relay=True)
+    with sock:
+        method = 2 if landing["authenticated"] else 0
+        sock.sendall(bytes([5, 1, method]))
+        if _recv_exact(sock, 2) != bytes([5, method]):
+            raise ValueError("落地未接受 SOCKS5 认证方式")
+    return int((time.monotonic() - start) * 1000)
+
+
+def test_relay(key, node_doh=None, *, on_start=None, landing=None):
+    """Standalone tests never send landing credentials or issue a save ticket."""
     if not isinstance(key, str) or (node_doh is not None and type(node_doh) is not bool):
         return {"ok": False, "message": cbox_clash.MISSING}
     try:
         host = cbox_clash.reference(key)["host"]
-        with cbox_clash.activate(host, diagnose=True, node_doh=node_doh) as (relay, worker):
+        with cbox_clash.activate(host, diagnose=True, node_doh=node_doh, on_start=on_start) as (relay, worker):
             if not worker or not relay:
                 return {"ok": False, "message": cbox_clash.MISSING}
             try:
-                latency = _verify_https(relay, worker)
+                if landing is not None:
+                    latency = _landing_greeting(relay, landing)
+                elif on_start:
+                    latency = _verify_https(relay, worker, fixed_target=True)
+                else:
+                    latency = _verify_https(relay, worker)
             except (OSError, ValueError):
-                return {"ok": False, "message": worker.relay_error or "中转未通过 HTTPS 验证"}
+                failed = "未收到落地 SOCKS5 握手确认" if landing else "中转未通过 HTTPS 验证"
+                return {"ok": False, "message": worker.relay_error or failed}
             return {"ok": True, "latency": latency}
     except (OSError, ValueError):
         return {"ok": False, "message": "独立节点不可用，请刷新节点"}
+
+
+_probe_slots = threading.BoundedSemaphore(3)
+_probe_lock = threading.Lock()
+_probe_workers = {}
+_probe_stopped = {}
+
+
+def relay_latency(body, *, stop=False):
+    """Use a fixed TLS target or the saved SOCKS5 address, never a supplied host."""
+    batch = body.get("batch") if isinstance(body, dict) else None
+    if not isinstance(batch, str) or not re.fullmatch("[0-9a-f]{32}", batch):
+        return {"ok": False, "message": "无效的测速任务"}
+    cancelled = {"ok": False, "message": "测速已取消"}
+    if stop:
+        with _probe_lock:
+            # A request from the browser may still be arriving after cancellation.
+            _probe_stopped[batch] = time.monotonic()
+            if len(_probe_stopped) > 128:
+                del _probe_stopped[next(iter(_probe_stopped))]
+            targets = [p for p, owner in _probe_workers.items() if owner == batch]
+        for proc in targets:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return {"ok": True}
+    if not _probe_slots.acquire(timeout=2):
+        return {"ok": False, "message": "测速繁忙，请稍后重测"}
+    worker = None
+
+    def register(proc):
+        nonlocal worker
+        with _probe_lock:
+            if batch in _probe_stopped:
+                raise ValueError("cancelled")
+            worker = proc
+            _probe_workers[proc] = batch
+
+    try:
+        with _probe_lock:
+            if batch in _probe_stopped:
+                return cancelled
+        landing = None
+        if "proxyId" in body:
+            proxy = next((p for p in proxies() if p["id"] == body["proxyId"]), None)
+            if not proxy or proxy.get("type") != "socks5":
+                return {"ok": False, "message": "找不到已保存的 SOCKS5 落地代理"}
+            landing = dict(host=proxy["host"], port=int(proxy["port"]), authenticated=bool(proxy.get("user")))
+        result = test_relay(body.get("relayId"), body.get("nodeDoh"), on_start=register, landing=landing)
+        with _probe_lock:
+            return cancelled if batch in _probe_stopped else result
+    finally:
+        with _probe_lock:
+            _probe_workers.pop(worker, None)
+        _probe_slots.release()
 
 
 def check_proxy(px, verify_tls=False):
@@ -3938,6 +4013,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"ok": False, "message": "请先解除其他节点对该中转的引用"})
                 save_proxies([p for p in lst if p["id"] not in ids])
             return self.send(200, {"ok": True, "message": "已删除 %d 个代理" % len(ids)})
+        if path in ("/api/proxies/relay-latency", "/api/proxies/relay-latency/stop"):
+            return self.send(200, relay_latency(b, stop=path.endswith("/stop")))
         if path == "/api/proxies/test-relay":
             return self.send(200, cbox_clash.traced(b.get("traceId"), lambda: test_relay(b.get("relayId"), b.get("nodeDoh")),
                              "%s / %s" % (VERSION, updates.ACTIVE), standalone=True))
