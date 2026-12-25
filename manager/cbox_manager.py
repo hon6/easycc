@@ -2079,7 +2079,10 @@ def _tunnel(px, host, port, timeout=10, *, is_relay=False):
             status = data.split(b"\r\n", 1)[0].split()[1:2]
             if status != [b"200"]:
                 raise ValueError("用户名或密码错误" if status == [b"407"] else "HTTP 代理拒绝连接")
-        cbox_clash.trace(stage + " · 本段代理已接受请求")
+        if is_relay or px["host"] == "127.0.0.1":
+            cbox_clash.trace(stage + " · 本地请求已受理，远端尚未确认")
+        else:
+            cbox_clash.trace(stage + " · 本段代理已接受请求")
         return s, int((time.monotonic() - t0) * 1000)
     except (OSError, ValueError) as exc:
         s.close()
@@ -2122,40 +2125,63 @@ def download_speed(px):
     return ms, round(got * 8 / max(0.001, time.monotonic() - start) / 1e6, 2)
 
 
-def _verify_https(route):
-    cbox_clash.trace("开始校验 HTTPS 证书与连通性")
+def _relay_failure(worker):
+    if not worker:
+        return ""
+    # The kernel writes its warning on a different pipe from the SOCKS stream.
+    if not worker.relay_error:
+        worker.relay_failed.wait(.12)
+    if worker.relay_error:
+        cbox_clash.trace(worker.relay_error + "，停止重复探测")
+    return worker.relay_error
+
+
+def _verify_https(route, worker=None):
     import ssl
-    sock, latency = _tunnel(route, "1.1.1.1", 443, timeout=7)
-    with sock, ssl.create_default_context().wrap_socket(sock, server_hostname="1.1.1.1"):
-        return latency
+    context = ssl.create_default_context()
+    # Match Mihomo's default TLS host, then try an IP without local DNS.
+    for target in ("www.gstatic.com", "1.1.1.1"):
+        cbox_clash.trace("校验 HTTPS · " + target)
+        start = time.monotonic()
+        try:
+            sock, _ = _tunnel(route, target, 443, timeout=7)
+            with sock, context.wrap_socket(sock, server_hostname=target):
+                cbox_clash.trace("HTTPS 证书验证通过 · " + target)
+                return int((time.monotonic() - start) * 1000)
+        except (OSError, ValueError) as exc:
+            if _relay_failure(worker):
+                raise
+            cbox_clash.trace("HTTPS 验证失败 · " + target + " · " + cbox_clash.error_tag(exc))
+            if (target == "1.1.1.1" or isinstance(exc, ssl.SSLCertVerificationError)
+                    or "用户名或密码错误" in str(exc)):
+                raise
 
 
-def test_relay(key):
+def test_relay(key, node_doh=None):
     """Verify a single independent relay. Never accept a destination or landing credentials."""
-    if not isinstance(key, str):
+    if not isinstance(key, str) or (node_doh is not None and type(node_doh) is not bool):
         return {"ok": False, "message": cbox_clash.MISSING}
     try:
         host = cbox_clash.reference(key)["host"]
-        with cbox_clash.activate(host, diagnose=True) as (relay, worker):
+        with cbox_clash.activate(host, diagnose=True, node_doh=node_doh) as (relay, worker):
             if not worker or not relay:
                 return {"ok": False, "message": cbox_clash.MISSING}
-            start = time.monotonic()
             try:
-                _verify_https(relay)
-            except (OSError, ValueError) as exc:
-                cbox_clash.trace("中转 HTTPS 验证失败 · " + cbox_clash.error_tag(exc))
+                latency = _verify_https(relay, worker)
+            except (OSError, ValueError):
                 return {"ok": False, "message": worker.relay_error or "中转未通过 HTTPS 验证"}
-            return {"ok": True, "latency": int((time.monotonic() - start) * 1000)}
+            return {"ok": True, "latency": latency}
     except (OSError, ValueError):
         return {"ok": False, "message": "独立节点不可用，请刷新节点"}
 
 
 def check_proxy(px, verify_tls=False):
     try:
-        with cbox_clash.activate((px.get("relay") or {}).get("host"), diagnose=True) as (relay, worker):
+        with cbox_clash.activate((px.get("relay") or {}).get("host"), diagnose=True,
+                                 node_doh=px.get("nodeDoh")) as (relay, worker):
             if relay:
                 px = dict(px, relay=relay)
-            result = _check_proxy(px)
+            result = _check_proxy(px, worker)
             if not result["ok"] and worker and worker.relay_error:
                 result["error"] = worker.relay_error
             if verify_tls and not FAKE and not result.get("mbps"):
@@ -2164,7 +2190,7 @@ def check_proxy(px, verify_tls=False):
                 if not result["ok"] and (worker and worker.relay_error or "用户名或密码错误" in result["error"]):
                     return result
                 try:
-                    latency = _verify_https(px)
+                    latency = _verify_https(px, worker)
                     if not result["ok"]:
                         result.update(ok=True, error="", latency=latency, ip="出口未知",
                                       country="", countryName="", city="", timezone="", isp="")
@@ -2177,7 +2203,7 @@ def check_proxy(px, verify_tls=False):
         return {"ok": False, "error": "独立中转不可用，请检查本机节点或重新选择", "at": int(time.time())}
 
 
-def _check_proxy(px):
+def _check_proxy(px, worker=None):
     """检测代理：能否连通、延迟、出口 IP、国家 / 城市 / 时区 / 运营商 / 是否机房"""
     if FAKE:
         time.sleep(0.8)
@@ -2192,6 +2218,8 @@ def _check_proxy(px):
         cbox_clash.trace("HTTPS 测速通过 · %.2f Mbps" % speed)
         res.update(ok=True, latency=ms, mbps=speed, error="")
     except Exception as exc:
+        if _relay_failure(worker):
+            return dict(res, error=worker.relay_error)
         cbox_clash.trace("测速失败 · " + cbox_clash.error_tag(exc))
         res["speedError"] = "无法完成 HTTPS 下载测速"
     try:
@@ -2409,11 +2437,17 @@ def update_proxy(body, *, preview=False):
                     raise ValueError("中转和落地不能是同一地址")
             except ValueError as exc:
                 return {"ok": False, "message": str(exc)}
+        marker, prior_doh, node_doh = None, None, body.get("nodeDoh")
         if new["relayId"].startswith(cbox_clash.PREFIX):
             chosen = cbox_clash.nodes().get(new["relayId"])
             if not chosen or not cbox_clash.core():
                 return {"ok": False, "message": cbox_clash.MISSING}
             new["relayName"] = chosen["name"]
+            if cbox_clash.can_set_dns(chosen):
+                marker = cbox_clash.dns_marker(chosen)
+                prior_doh = marker.is_file()
+                if node_doh is None:
+                    node_doh = prior_doh
         else:
             new.pop("relayName", None)
         if "udp" in body:
@@ -2423,9 +2457,13 @@ def update_proxy(body, *, preview=False):
         if new.get("udp") and (new["type"] != "socks5" or new["relayId"]):
             return {"ok": False, "message": "UDP 仅适用于单跳 SOCKS5"}
         route = linked_proxy(new, library)
+        if node_doh is not None:
+            if marker is None or type(node_doh) is not bool:
+                return {"ok": False, "message": "节点 DNS 选项无效，请刷新节点"}
+            route["nodeDoh"] = node_doh
         # Bind the short-lived proof to both hops, including stored passwords.
         key = hashlib.sha256(json.dumps([p["id"], build_proxy(p), p.get("relayId"), p.get("udp"),
-                                        build_proxy(new), new["relayId"], new.get("udp"), cbox_clash.native_enabled(),
+                                        build_proxy(new), new["relayId"], new.get("udp"), cbox_clash.native_enabled(), prior_doh, node_doh,
                                         build_proxy(route["relay"]) if route.get("relay") else ""]).encode()).digest()
         if preview:
             return {"ok": True, "route": route, "key": key}
@@ -2436,7 +2474,7 @@ def update_proxy(body, *, preview=False):
         if "udp" not in p and new.get("udp") is False:
             udp_changed = any(read_env(os.path.join(inst_dir(n), "conf/config.env")).get("SOCKS_UDP") == "1"
                               for n in proxy_public(p)["usedBy"])
-        changed = build_proxy(new) != build_proxy(p) or new["relayId"] != p.get("relayId", "") or udp_changed
+        changed = build_proxy(new) != build_proxy(p) or new["relayId"] != p.get("relayId", "") or udp_changed or node_doh != prior_doh
         bound = proxy_public(p)["usedBy"] if changed else []
         if any(active_job(n) for n in bound):
             return {"ok": False, "message": "关联环境有任务正在进行，请稍后保存"}
@@ -2468,8 +2506,19 @@ def update_proxy(body, *, preview=False):
                 update_env(path, edits)
                 written.append((path, old))
             p.update(new)
+            if node_doh != prior_doh:
+                if node_doh:
+                    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    cbox_clash._atomic_text(marker, "doh")
+                else:
+                    marker.unlink(missing_ok=True)
             save_proxies(lst)
         except OSError:
+            if node_doh != prior_doh and marker.is_file() != prior_doh:
+                if prior_doh:
+                    cbox_clash._atomic_text(marker, "doh")
+                else:
+                    marker.unlink(missing_ok=True)
             for path, old in written:
                 update_env(path, old)
             return {"ok": False, "message": "保存失败，请检查磁盘和文件权限"}
@@ -3646,7 +3695,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_proxies([p for p in lst if p["id"] not in ids])
             return self.send(200, {"ok": True, "message": "已删除 %d 个代理" % len(ids)})
         if path == "/api/proxies/test-relay":
-            return self.send(200, cbox_clash.traced(b.get("traceId"), lambda: test_relay(b.get("relayId")),
+            return self.send(200, cbox_clash.traced(b.get("traceId"), lambda: test_relay(b.get("relayId"), b.get("nodeDoh")),
                              "%s / %s" % (VERSION, updates.ACTIVE), standalone=True))
         if path == "/api/proxies/test-edit":
             return self.send(200, cbox_clash.traced(b.get("traceId"), lambda: test_proxy_edit(b),

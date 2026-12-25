@@ -893,7 +893,12 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
     <div class="c-warn" id="pxExpired" hidden></div>
     <div id="pxWinBox" hidden>
       <div class="row"><span id="pxEngine" class="help"></span><span class="spacer"></span>
+        <button class="btn sm" type="button" id="pxSingle" title="只测试所选节点，不连接落地代理，也不更换节点">单测中转</button>
         <button class="btn sm" type="button" id="pxNative">启用 Windows 原生中转</button>
+      </div>
+      <div id="pxDnsBox" hidden>
+        <label class="row"><input type="checkbox" class="cb" id="pxDoh">用阿里加密 DNS 解析中转节点域名</label>
+        <div class="help">仅用于该节点。测试时临时生效，保存后共用此节点的环境下次启动时生效。</div>
       </div>
       <div id="pxNativeState" class="help" role="status"></div>
       <div class="help">Mihomo 1.19.36 · <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/LICENSE" target="_blank" rel="noopener">许可</a> · <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/source.tar.gz" target="_blank" rel="noopener">源码</a></div>
@@ -1622,6 +1627,10 @@ function editProxy(p){
   let nodes=[],nodeError="",needsCore=false;
   const find=$("pxFind"),expired=$("pxExpired");
   const native=$("pxNative"),winState=$("pxNativeState"),winBox=$("pxWinBox");
+  const single=$("pxSingle"),doh=$("pxDoh"),dnsBox=$("pxDnsBox");
+  const dnsDraft=new Map();
+  const chosenDns=n=>typeof n?.nodeDoh==="boolean"?{nodeDoh:dnsDraft.get(n.id)??n.nodeDoh}:{};
+  busyButton(single,false);
   let windows=false,nativeOn=false,nativeReady=false;
   winBox.hidden=true;winState.textContent="";busyButton(native,false);
   let selected=new Set(),verified="";
@@ -1649,6 +1658,10 @@ function editProxy(p){
   function explainRelay(){
     const id=select.value;
     winBox.hidden=!windows||!independent(id);
+    const node=nodes.find(n=>n.id===id);
+    single.style.display=node&&!needsCore?"":"none";
+    dnsBox.hidden=!node||needsCore||typeof node.nodeDoh!=="boolean";
+    doh.checked=!!chosenDns(node).nodeDoh;
     if(needsCore&&independent(id)){hint.textContent=nodeError;return}
     hint.textContent=independent(id)?(nodes.some(n=>n.id===id)?"仅此代理使用该节点。电脑 Clash 保持原线路，节点断开不回退。":nodeError||"未找到该独立节点，请重新选择并测试。")
       :id?"使用代理库中的中转。本机 Clash 端口会跟随电脑的选择。"
@@ -1718,7 +1731,7 @@ function editProxy(p){
     if(native.disabled||test.disabled||refresh.disabled||install.disabled)return;
     const warning=nativeOn?"切回 WSL 独立内核？":(nativeReady?"":"将下载约 25 MiB 的已校验组件。")+"启用 Windows 原生独立中转？";
     if(!confirm(warning+"\n\n此设置适用于本机所有 easyCC 独立节点，不修改 Clash。正在运行的环境重启后生效。"))return;
-    invalidate();verified="";busyButton(native,true);test.disabled=true;refresh.disabled=true;install.disabled=true;find.disabled=true;
+    invalidate();verified="";busyButton(native,true);test.disabled=true;refresh.disabled=true;install.disabled=true;single.disabled=find.disabled=true;
     winState.textContent=nativeOn?"正在切换…":"正在准备并验证 Windows 组件…";
     const timer=setInterval(async()=>{
       if(session!==pxSession){clearInterval(timer);return}
@@ -1735,7 +1748,7 @@ function editProxy(p){
       await loadNodes();
       if(session===pxSession){winState.textContent="已切换，请重新测试。正在运行的环境重启后生效。";box.hidden=true}
     }catch{if(session===pxSession)winState.textContent="本机服务连接中断，请刷新节点确认状态。"}
-    finally{clearInterval(timer);if(session===pxSession){busyButton(native,false);test.disabled=false;refresh.disabled=false;install.disabled=false;find.disabled=false}}
+    finally{clearInterval(timer);if(session===pxSession){busyButton(native,false);test.disabled=false;refresh.disabled=false;install.disabled=false;single.disabled=find.disabled=false}}
   };
   install.onclick=async()=>{
     if(install.disabled)return;
@@ -1760,7 +1773,8 @@ function editProxy(p){
   };
   refresh.onclick=()=>{verified="";invalidate();loadNodes()};
   loadNodes();
-  select.onchange=explainRelay;
+  select.onchange=()=>{verified="";explainRelay()};
+  doh.onchange=()=>{verified="";dnsDraft.set(select.value,doh.checked)};
   function feedback(text,style="c-mute"){status.className=style;status.textContent=text}
   function invalidate(){
     revision++;token="";clearTimeout(pxExpiry);save.disabled=true;
@@ -1774,15 +1788,19 @@ function editProxy(p){
   function draft(){
     const data={id:p.id,relayId:$("pxRelay").value,pass:$("pxPass").value,clearPassword:$("pxClear").checked};
     keys.forEach(k=>data[k]=field(k).value.trim());
-    data.udp=udp.checked;return data;
+    data.udp=udp.checked;return {...data,...chosenDns(nodes.find(n=>n.id===select.value))};
   }
-  find.onclick=async()=>{
-    if(find.disabled||test.disabled||refresh.disabled||needsCore)return;
+  find.onclick=()=>probeNodes(false);
+  single.onclick=()=>probeNodes(true);
+  async function probeNodes(onlyCurrent){
+    if(find.disabled||single.disabled||test.disabled||refresh.disabled||needsCore)return;
     invalidate();const current=revision;
     const first=select.value,valid=()=>session===pxSession&&revision===current;
     const rank=n=>n.id===first?0:selected.has(n.id)?1:2;
-    const list=[...nodes].sort((a,b)=>rank(a)-rank(b)).slice(0,5);
-    resetLogs();verified="";busyButton(find,true);native.disabled=true;test.disabled=true;refresh.disabled=true;
+    const list=onlyCurrent?nodes.filter(n=>n.id===first):[...nodes].sort((a,b)=>rank(a)-rank(b)).slice(0,5);
+    if(!list.length){feedback("请先刷新并选择独立节点。","c-warn");return}
+    resetLogs();verified="";busyButton(onlyCurrent?single:find,true);single.disabled=find.disabled=true;
+    native.disabled=true;test.disabled=true;refresh.disabled=true;
     let done=0,match=null,reason="",complete;
     const matched=new Promise(resolve=>{complete=resolve});
     const progress=()=>feedback(`正在验证中转 HTTPS · ${done}/${list.length} · 不发送落地账号或密码`);
@@ -1791,7 +1809,7 @@ function editProxy(p){
       while(valid()&&!match&&queue.length){
         const n=queue.shift();
         let result;
-        try{result=await tracedTest("/api/proxies/test-relay",{relayId:n.id},"中转 "+(list.indexOf(n)+1)+" · "+n.type.toUpperCase())}
+        try{result=await tracedTest("/api/proxies/test-relay",{relayId:n.id,...chosenDns(n)},(onlyCurrent?"当前中转":"中转 "+(list.indexOf(n)+1))+" · "+n.type.toUpperCase())}
         catch{result={ok:false,message:"无法连接本机服务"}}
         if(!valid()||match)return;
         done++;
@@ -1807,16 +1825,16 @@ function editProxy(p){
     try{
       await probe(true);
       if(valid()&&!match)await Promise.race([matched,Promise.all([probe(),probe()])]);
-      if(valid()&&!match)feedback(`${done} 个中转均未通过 HTTPS 测试，未更换节点。${reason||""}`,"c-bad");
+      if(valid()&&!match)feedback(onlyCurrent?(reason||"中转未通过 HTTPS 测试"):`${done} 个中转未通过测试，未更换节点。首个节点 · ${reason||"测试失败"}`,"c-bad");
     }finally{
-      if(session===pxSession){busyButton(find,false);native.disabled=false;test.disabled=false;refresh.disabled=false}
+      if(session===pxSession){busyButton(find,false);busyButton(single,false);native.disabled=false;test.disabled=false;refresh.disabled=false}
     }
   };
   test.onclick=async()=>{
     if(test.disabled)return;
     if(needsCore&&independent(select.value)){feedback("请先安装独立中转组件。","c-warn");return}
     invalidate();const current=revision;
-    busyButton(test,true);native.disabled=true;find.disabled=true;feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
+    busyButton(test,true);native.disabled=true;single.disabled=find.disabled=true;feedback(udp.checked?"正在测试 TCP 和 UDP…":"正在测试连接…");
     try{
       resetLogs();const r=await tracedTest("/api/proxies/test-edit",draft(),"代理连接测试");
       if(session!==pxSession||current!==revision)return;
@@ -1826,7 +1844,7 @@ function editProxy(p){
       token=r.testToken;save.disabled=false;
       pxExpiry=setTimeout(()=>{if(session===pxSession){invalidate();feedback("测试已过期，请重新测试。")}},300000);
     }catch{if(session===pxSession&&current===revision)feedback("测试失败，请重试。","c-bad")}
-    finally{if(session===pxSession){busyButton(test,false);native.disabled=false;find.disabled=false}}
+    finally{if(session===pxSession){busyButton(test,false);native.disabled=false;single.disabled=find.disabled=false}}
   };
   save.onclick=async()=>{
     if(!token||save.disabled)return;

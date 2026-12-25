@@ -155,6 +155,48 @@ items:
         self.assertEqual(cfg["rules"], ["MATCH,EASYCC_NODE"])
         self.assertNotIn("token", str(cfg))
 
+    def test_node_doh_requires_matching_full_test_and_is_used_by_legacy_launcher(self):
+        import subprocess
+        self.file.write_text(self.data)
+        node_id, = clash.nodes()
+        node = clash.nodes()[node_id]
+        root = clash._component_dir()
+        root.mkdir(parents=True)
+        (root / "mihomo").write_text("#!/bin/sh\nexit 0\n")
+        (root / "mihomo").chmod(0o700)
+        self.assertFalse(clash.options()["nodes"][0]["nodeDoh"])
+        self.assertFalse(clash.can_set_dns(dict(node, server="127.0.0.1")))
+        cfg = clash.config(node, 1080, "user", "pass", node_doh=True)
+        self.assertEqual(cfg["dns"]["proxy-server-nameserver"], ["https://223.5.5.5/dns-query"])
+        self.assertEqual(cfg["dns"]["nameserver"], ["system"])
+        self.assertNotIn("listen", cfg["dns"])
+        self.assertFalse(clash.dns_marker(node).exists())
+        with patch.object(manager, "BASE", str(self.directory)), patch.object(manager, "check_proxy",
+                return_value={"ok": True, "mbps": 2}) as check:
+            manager.add_proxies("socks5://exit.example:1080")
+            body = dict(id=manager.proxies()[0]["id"], relayId=node_id, nodeDoh=True)
+            ticket = manager.test_proxy_edit(body)["testToken"]
+            self.assertTrue(check.call_args.args[0]["nodeDoh"])
+            self.assertFalse(manager.update_proxy(dict(body, testToken=ticket, nodeDoh=False))["ok"])
+            self.assertFalse(clash.dns_marker(node).exists())
+            ticket = manager.test_proxy_edit(body)["testToken"]
+            self.assertTrue(manager.update_proxy(dict(body, testToken=ticket))["ok"])
+            self.assertTrue(clash.options()["nodes"][0]["nodeDoh"])
+            self.assertFalse(clash.dns_marker(dict(node, port=444)).exists())
+            path = self.directory / "test.json"
+            legacy = dict(cfg)
+            del legacy["dns"]
+            path.write_text(json.dumps(legacy))
+            subprocess.run([clash._legacy_bin(root) / "mihomo", "-f", path], check=True)
+            self.assertEqual(json.loads(path.read_text())["dns"], cfg["dns"])
+            body["nodeDoh"] = False
+            path.write_text(json.dumps(clash.config(node, 1080, "user", "pass", node_doh=False)))
+            subprocess.run([clash._legacy_bin(root) / "mihomo", "-f", path], check=True)
+            self.assertFalse(json.loads(path.read_text())["dns"]["enable"])
+            ticket = manager.test_proxy_edit(body)["testToken"]
+            self.assertTrue(manager.update_proxy(dict(body, testToken=ticket))["changed"])
+            self.assertFalse(clash.dns_marker(node).exists())
+
     def test_only_selected_profile(self):
         profiles = self.directory / "profiles"
         profiles.mkdir()
@@ -203,11 +245,42 @@ class RelayHandshakeTests(unittest.TestCase):
             result = manager.test_relay(key)
             self.assertTrue(result["ok"])
             self.assertNotIn("testToken", result)
-            tls.assert_called_once_with(relay)
+            tls.assert_called_once_with(relay, activate.return_value.__enter__.return_value[1])
             tls.side_effect = TimeoutError("sensitive")
             result = manager.test_relay(key)
             self.assertFalse(result["ok"])
             self.assertNotIn("sensitive", str(result))
+
+    def test_tls_retries_only_through_same_tunnel(self):
+        import ssl
+        route = {"host":"exit.invalid", "relay":{"host":"relay.invalid"}}
+        with patch.object(manager, "_tunnel") as tunnel, patch.object(ssl, "create_default_context") as tls:
+            tunnel.side_effect = [TimeoutError(), (unittest.mock.MagicMock(), 1)]
+            manager._verify_https(route)
+            self.assertEqual(tunnel.call_args_list, [
+                unittest.mock.call(route, host, 443, timeout=7) for host in ("www.gstatic.com", "1.1.1.1")])
+            self.assertEqual(tls.return_value.wrap_socket.call_args.kwargs["server_hostname"], "1.1.1.1")
+            tunnel.reset_mock()
+            tunnel.side_effect = None
+            tunnel.return_value = (unittest.mock.MagicMock(), 1)
+            tls.return_value.wrap_socket.side_effect = ssl.SSLCertVerificationError()
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                manager._verify_https(route)
+            tunnel.assert_called_once()
+
+    def test_kernel_dial_timeout_stops_speed_and_tls_retries(self):
+        worker = unittest.mock.Mock(relay_error=clash._diagnosis(
+            "dial EASYCC_NODE error: dial tcp private:1234: i/o timeout", "anytls"))
+        self.assertIn("TCP 拨号超时", worker.relay_error)
+        with patch.object(manager, "FAKE", False), patch.object(manager, "_tunnel", side_effect=TimeoutError) as dial:
+            result = manager._check_proxy({}, worker)
+            self.assertEqual(result["error"], worker.relay_error)
+            self.assertFalse(result["ok"])
+            dial.assert_called_once()
+            dial.reset_mock()
+            with self.assertRaises(TimeoutError):
+                manager._verify_https({}, worker)
+            dial.assert_called_once()
 
     def test_literal_address_matches_gateway(self):
         self.assertEqual(manager._socks_address("192.0.2.8"), bytes([1, 192, 0, 2, 8]))

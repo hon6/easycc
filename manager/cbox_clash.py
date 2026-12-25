@@ -68,6 +68,28 @@ def _legacy_link():
         tmp.unlink(missing_ok=True)
 
 
+# Fixed resolver, only for first-hop server names and only after explicit opt-in.
+_DOH = {"enable": True, "ipv6": False, "enhanced-mode": "redir-host",
+        "default-nameserver": ["system"], "nameserver": ["system"],
+        "proxy-server-nameserver": ["https://223.5.5.5/dns-query"]}
+
+
+def dns_marker(node):
+    # Both legacy forwarders replace the display name before launching Mihomo.
+    raw = json.dumps(dict(node, name="EASYCC_NODE"), sort_keys=True).encode()
+    return _component_dir() / "node-dns" / hashlib.sha256(raw).hexdigest()
+
+
+def can_set_dns(node):
+    if os.environ.get("EASYCC_WSL") != "1" or not isinstance(node.get("server"), str):
+        return False
+    try:
+        ipaddress.ip_address(node["server"])
+        return False
+    except ValueError:
+        return "." in node["server"] and not node["server"].lower().rstrip(".").endswith((".local", ".localhost"))
+
+
 def _node_dns():
     """Use only the active Verge upstream resolver settings for node names.
 
@@ -240,7 +262,7 @@ def _legacy_bin(root, *, native=None):
     # The legacy forwarder builds its own config before invoking this launcher.
     # Limit address racing to the existing single-node listener.
     script = """#!/usr/bin/python3 -I
-import json, os, sys
+import hashlib, json, os, sys
 from pathlib import Path
 root = Path(__file__).resolve().parent.parent
 args = sys.argv[1:]
@@ -249,9 +271,13 @@ cfg = json.loads(path.read_bytes())
 if cfg.get("rules") != ["MATCH,EASYCC_NODE"] or len(cfg["proxies"]) != 1:
     sys.exit(1)
 cfg["tcp-concurrent"] = True
-dns = json.loads((Path(__file__).resolve().parent / "dns.json").read_text())
-if dns:
-    cfg["dns"] = dns
+if "dns" not in cfg:
+    key = hashlib.sha256(json.dumps(cfg["proxies"][0], sort_keys=True).encode()).hexdigest()
+    dns = json.loads((Path(__file__).resolve().parent / "dns.json").read_text())
+    if (root / "node-dns" / key).is_file():
+        dns = """ + repr(_DOH) + """
+    if dns:
+        cfg["dns"] = dns
 """
     if native:
         settings = {"folder": str(_native_folder()), "interop": os.environ.get("WSL_INTEROP", "")}
@@ -575,6 +601,10 @@ def options():
     result = {"nodes": items, "message": message}
     if items and os.environ.get("EASYCC_WSL") == "1":
         result.update(windows=True, native=native_enabled(), nativeReady=_native_ready())
+        for item in items:
+            node = entries[item["id"]]
+            if can_set_dns(node):
+                item["nodeDoh"] = dns_marker(node).is_file()
         selected, expires = _profile_hints()
         result["selected"] = [item["id"] for item in items if item["name"] in selected]
         if expires and expires <= time.time():
@@ -592,7 +622,7 @@ def reference(key):
     return {"id": key, "type": "socks5", "host": key[len(PREFIX):] + SUFFIX, "port": 1}
 
 
-def config(node, port, user, password):
+def config(node, port, user, password, *, node_doh=None):
     # Do not inherit groups, rules, listeners, API or TUN.
     result = {"mode": "rule", "allow-lan": False, "bind-address": "127.0.0.1", "ipv6": False,
             "tcp-concurrent": os.environ.get("EASYCC_WSL") == "1",
@@ -600,9 +630,14 @@ def config(node, port, user, password):
             "skip-auth-prefixes": [], "log-level": "silent", "tun": {"enable": False},
             "proxies": [dict(node, name="EASYCC_NODE")], "rules": ["MATCH,EASYCC_NODE"]}
     if os.environ.get("EASYCC_WSL") == "1":
-        dns = _node_dns()
-        if dns:
-            result["dns"] = dns
+        if node_doh is None and can_set_dns(node):
+            node_doh = dns_marker(node).is_file()
+        if node_doh and not can_set_dns(node):
+            raise ValueError(MISSING)
+        dns = _DOH if node_doh else _node_dns()
+        if dns or node_doh is not None:
+            # Explicitly override a previously saved choice during a draft test.
+            result["dns"] = dns or {"enable": False}
     return result
 
 
@@ -720,6 +755,7 @@ def _diagnosis(line, protocol):
         (("x509:", "certificate", "tls handshake"), "中转节点 TLS 验证失败，请检查节点域名、证书和系统时间"),
         (("network is unreachable", "no route to host"), "中转节点网络不可达，请检查网络路由"),
         (("connection refused",), "中转连接被拒绝，请检查节点和端口"),
+        (("dial tcp",), "中转节点 TCP 拨号超时" if "timeout" in detail or "timed out" in detail else "中转节点 TCP 拨号失败"),
         (("deadline exceeded", "timeout", "timed out", "no recent network activity"),
          "独立中转连接超时"),
     ):
@@ -747,10 +783,11 @@ def _read_warnings(proc, protocol, emit=None):
                     emit("本地监听端口被占用")
             if reason:
                 proc.relay_error = reason
+                proc.relay_failed.set()
 
 
 @contextlib.contextmanager
-def activate(host, diagnose=False):
+def activate(host, diagnose=False, *, node_doh=None):
     if not host or not host.endswith(SUFFIX):
         yield None, None
         return
@@ -767,12 +804,16 @@ def activate(host, diagnose=False):
         port = temp.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="easycc-node-") as d:
         path = Path(d) / "config.yaml"
-        cfg = config(node, port, user, password)
+        cfg = config(node, port, user, password, node_doh=node_doh)
         try:
             ipaddress.ip_address(node["server"])
             trace("中转地址为 IP，无需 DNS")
         except ValueError:
-            trace("中转地址为域名 · " + ("使用 Clash 节点 DNS" if cfg.get("dns") else "使用系统 DNS"))
+            dns = cfg.get("dns", {})
+            source = "阿里加密 DNS" if dns == _DOH else "Clash 节点 DNS" if dns.get("enable") else "系统 DNS"
+            trace("中转地址为域名 · 使用" + source)
+        if node["type"] in ("anytls", "hysteria2"):
+            trace("中转传输 · " + ("TCP" if node["type"] == "anytls" else "QUIC / UDP"))
         if diagnose:
             cfg["log-level"] = "warning"
         path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -784,6 +825,7 @@ def activate(host, diagnose=False):
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if diagnose else subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT if diagnose else subprocess.DEVNULL)
         proc.relay_error = ""
+        proc.relay_failed = threading.Event()
         if diagnose:
             threading.Thread(target=_read_warnings, args=(proc, node["type"], getattr(_trace_context, "sink", None)), daemon=True).start()
         try:
