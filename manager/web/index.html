@@ -982,7 +982,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
   <div class="dbody">
     <div class="f"><label>链接</label><input class="in mono" id="oUrl" placeholder="https://"></div>
     <div class="f"><label>用哪个环境打开（出口 IP、时区、语言都跟这个环境一致）</label><div class="plist" id="oEnvs" style="max-height:300px"></div></div>
-    <label class="row" style="font-size:12.5px;color:var(--mute)"><input type="checkbox" class="cb" id="oShow" checked>打开后显示浏览器桌面</label>
+    <label class="row" style="font-size:12.5px;color:var(--mute)"><input type="checkbox" class="cb" id="oShow" checked>打开后显示环境浏览器</label>
     <div class="help" id="oMsg" style="margin-top:6px"></div>
   </div>
   <div class="df"><span class="spacer"></span><button class="btn" onclick="closeAll()">取消</button><button class="btn pri" id="oGo" onclick="doOpenUrl()">打开</button></div>
@@ -1299,7 +1299,7 @@ function renderEnvs(){
       <td><div class="path" title="${esc(e.path)}">${esc(e.pathShort||e.path)}</div><div class="tools">
         <button class="pcount${(e.forwards||[]).length?"":" none"}" data-a="ports" title="${(e.forwards||[]).length?e.forwards.map(f=>"localhost:"+f.host+(f.host!==f.env?" ← 环境 "+f.env:"")+(f.proc?"（"+f.proc+"）":"")).join("\n")+"\n":""}端口映射（像 VS Code 的「端口」）">${ICON.port}${(e.forwards||[]).length?`<b>${e.forwards.length}</b>`:""}</button>
         ${cloudBtn(e)}
-        <button class="ib bdgw" title="环境浏览器${e.tabs?"（"+e.tabs+" 个标签页，关掉窗口也保留，下次打开直接恢复）":""}" data-a="desktop" ${run?"":"disabled"}>${ICON.globe}${e.tabs?`<b class="bdg">${e.tabs>99?"99+":e.tabs}</b>`:""}</button>
+        <button class="ib bdgw" aria-label="打开环境浏览器" title="打开环境浏览器${e.tabs?"（"+e.tabs+" 个标签页，关掉窗口也保留，下次打开直接恢复）":""}" data-a="browser" ${run?"":"disabled"}>${ICON.globe}${e.tabs?`<b class="bdg">${e.tabs>99?"99+":e.tabs}</b>`:""}</button>
         ${e.kind==="desktop"?"":klBtn(e)}
         ${e.kind==="browser"?"":`<button class="ib" title="终端里运行默认 agent（在环境后台「Agent」里安装和切换）" data-a="claude" ${run?"":"disabled"}>${ICON.term}</button>
         <button class="ib" title="VS Code / Cursor" data-a="vscode" ${run?"":"disabled"}>${ICON.code}</button>`}
@@ -1307,7 +1307,7 @@ function renderEnvs(){
       <td>${st}${resHTML(e)}</td>
       <td class="time">${ago(e.lastOpened)}</td>
       <td><div class="ops">
-        ${run?`<button class="btn sm pri" data-a="${e.kind!=="dev"?"desktop":"admin"}">打开</button>`:`<button class="btn sm pri" data-a="start" ${busy?"disabled":""}>${ICON.play}启动</button>`}
+        ${run?`<button class="btn sm pri" data-a="${e.kind==="browser"?"browser":e.kind==="desktop"?"desktop":"admin"}">打开</button>`:`<button class="btn sm pri" data-a="start" ${busy?"disabled":""}>${ICON.play}启动</button>`}
         <button class="ib" title="更多" data-a="more">${ICON.more}</button></div></td></tr>`}).join("");
   updSel();
 }
@@ -1318,6 +1318,51 @@ function openExternal(url){
   if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.cboxopen)window.webkit.messageHandlers.cboxopen.postMessage(url);
   else window.open(url,"_blank");
 }
+// Keep a single display per environment. The Mac app reuses windows by port.
+// In web browsers reserve the popup synchronously before the first await.
+const pendingViews=new Map();
+function nativeViewer(){return !!window.webkit?.messageHandlers?.cboxopen}
+async function openView(env,action,reserved){
+  const n=env.name,browser=action==="browser",label=browser?"浏览器":"桌面";
+  const native=nativeViewer(),prep=browser||(SYS.wsl&&env.kind==="dev"&&!native);
+  if(!env.desktopURL){toast("环境显示服务尚未就绪");return}
+  if(pendingViews.get(n)?.action===action){toast(label+"正在打开…");return}
+  const ticket={action};
+  pendingViews.set(n,ticket);
+  try{
+    const url=new URL(env.desktopURL);
+    const child=native?null:reserved===undefined?window.open(prep?"":url.href,"easycc_desktop_"+n):reserved;
+    if(!native&&(!child||child.closed)){toast(label+"窗口被拦截或关闭，请允许本站打开弹窗");return}
+    if(child)child.focus();
+    if(prep){
+      const show=text=>{
+        try{
+          if(!child||child.location.href!=="about:blank")return false;
+          child.document.title=n+" "+label;
+          const body=child.document.body;
+          body.style.cssText="margin:0;min-height:100vh;display:grid;place-items:center;background:#1c1c1e;color:#eee;font:14px system-ui";
+          body.textContent=text;return true;
+        }catch{return false}
+      };
+      const hint=browser?"正在打开环境浏览器…":"正在启动桌面和任务栏…";
+      if(!show(hint))toast(hint);
+      let r;
+      try{r=await api(`/api/envs/${n}/prepare-${action}`,{})}
+      catch{r={ok:false,message:"无法连接本机管理服务，请重新打开"+label}}
+      if(pendingViews.get(n)!==ticket||child?.closed)return;
+      if(!r.ok){if(!show(r.message))toast(r.message);return}
+      if(r.message)toast(r.message);
+      if(browser){
+        url.searchParams.set("view","browser");
+        url.searchParams.set("panel",String(r.panel||0));
+        url.searchParams.set("frame",String(r.frame||0));
+      }
+      if(child)child.location.replace(url.href);
+    }
+    if(native)window.open(url.href,"_blank");
+    api(`/api/envs/${n}/opened`,{});
+  }finally{if(pendingViews.get(n)===ticket)pendingViews.delete(n)}
+}
 $("envRows").addEventListener("click",async e=>{
   const fw=e.target.closest(".fwd");if(fw){openExternal(fw.dataset.url);return}
   const tr=e.target.closest("tr");if(!tr)return;const n=tr.dataset.n,env=ENVS.find(x=>x.name===n);
@@ -1325,34 +1370,7 @@ $("envRows").addEventListener("click",async e=>{
   const b=e.target.closest("[data-a]");if(!b)return;const a=b.dataset.a;
   if(a==="start"){await act(n,"start");toast("已加入任务：启动 "+n)}
   else if(a==="admin"){window.open(env.adminURL,"_blank");api(`/api/envs/${n}/opened`,{})}
-  else if(a==="desktop"){
-    // The Mac app restores native windows itself. A named WebKit target can stay hidden after close.
-    const native=!!window.webkit?.messageHandlers?.cboxopen;
-    const prep=SYS.wsl&&env.kind==="dev"&&!native;
-    const child=window.open(prep?"":env.desktopURL,native?"_blank":"easycc_desktop_"+n);
-    if(!native&&!child){toast("桌面窗口被拦截，请允许本站打开弹窗");return}
-    if(!native)child.focus();
-    if(prep){
-      const show=text=>{
-        try{
-          if(child.location.href!=="about:blank")return false;
-          child.document.title=n+" 桌面";
-          const body=child.document.body;
-          body.style.cssText="margin:0;min-height:100vh;display:grid;place-items:center;background:#1c1c1e;color:#eee;font:14px system-ui";
-          body.textContent=text;return true;
-        }catch{return false}
-      };
-      show("正在启动桌面和任务栏…");
-      let r;
-      try{r=await api(`/api/envs/${n}/prepare-desktop`,{})}
-      catch{r={ok:false,message:"无法连接本机管理服务，请重新打开桌面"}}
-      if(child.closed)return;
-      if(!r.ok){if(!show(r.message))toast(r.message);return}
-      if(r.message)toast(r.message);
-      child.location.replace(env.desktopURL);
-    }
-    api(`/api/envs/${n}/opened`,{});
-  }
+  else if(a==="browser"||a==="desktop")await openView(env,a);
   else if(a==="link"){openUrlModal("",n)}
   else if(a==="kiteline"){openKiteline(n,false)}
   else if(a==="cloud"){if(!ACCT||!ACCT.loggedIn){openLogin();return}const r=await api(`/api/envs/${n}/cloud-push`,{});toast(r.ok?"开始同步 "+n+" 到云端":r.message);if(r.ok){pollFast();loadJobs()}}
@@ -1543,16 +1561,16 @@ function openUrlModal(url,env){
 async function doOpenUrl(){
   let u=$("oUrl").value.trim();if(!u){toast("请填链接");return}if(!/^https?:\/\//i.test(u))u="https://"+u;
   if(!oPicked){toast("请选择环境");return}
-  const env=ENVS.find(e=>e.name===oPicked),show=$("oShow").checked,b=$("oGo");
-  // 先开一个空窗口占位（异步回来再 window.open 会被拦截），任务完成后再跳到浏览器桌面
-  const win=show?window.open("about:blank","_blank"):null;
-  if(win)win.document.write('<body style="background:#0e0e10;color:#8e8e93;font:14px system-ui;display:flex;align-items:center;justify-content:center;height:100vh">正在环境 '+esc(oPicked)+' 中打开…</body>');
+  const picked=oPicked,env=ENVS.find(e=>e.name===picked),show=$("oShow").checked,b=$("oGo");
+  // 普通浏览器先占用弹窗，原生客户端由 openView 按端口复用窗口。
+  const win=show&&!nativeViewer()?window.open("about:blank","_blank"):null;
+  if(win)win.document.write('<body style="background:#0e0e10;color:#8e8e93;font:14px system-ui;display:flex;align-items:center;justify-content:center;height:100vh">正在环境 '+esc(picked)+' 中打开…</body>');
   b.disabled=true;$("oMsg").innerHTML='<span class="spin"></span> '+(env.status==="running"?"正在打开…":"环境没在运行，先启动（约 20–60 秒）…");
-  const r=await api(`/api/envs/${oPicked}/open-url`,{url:u});
+  const r=await api(`/api/envs/${picked}/open-url`,{url:u});
   if(!r.ok){b.disabled=false;$("oMsg").innerHTML=`<span class="c-bad">${esc(r.message)}</span>`;if(win)win.close();return}
   pollFast();
   for(let i=0;i<240;i++){await new Promise(x=>setTimeout(x,1000));const j=await api("/api/jobs/"+r.job);
-    if(j.state==="done"){const e2=(await loadEnvs()).find(e=>e.name===oPicked);if(win&&e2)win.location=e2.desktopURL;closeAll();toast("已在 "+oPicked+" 的浏览器中打开");break}
+    if(j.state==="done"){const e2=(await loadEnvs()).find(e=>e.name===picked);closeAll();if(show&&e2)await openView(e2,"browser",win);else toast("已在 "+picked+" 的浏览器中打开");break}
     if(j.state==="failed"||j.state==="cancelled"){$("oMsg").innerHTML=`<span class="c-bad">打开失败：${esc(j.lines.slice(-1)[0]||"")}</span>`;if(win)win.close();break}}
   b.disabled=false;
 }

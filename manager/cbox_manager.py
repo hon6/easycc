@@ -705,6 +705,150 @@ def prepare_dev_desktop(name):
             messages.get(code, "无法启动桌面组件，请检查环境运行状态")}
 
 
+# Older installed images only ship the desktop viewer. Keep the same noVNC
+# endpoint for native clipboard integration, including in existing sessions.
+_BROWSER_VIEW = """const browserView = q.get('view') === 'browser';
+document.title = (name ? name + ' ' : '') + (browserView ? '浏览器' : '桌面');
+if (browserView) {
+  document.getElementById('msgT').textContent = '正在打开浏览器…';
+  // Keep canvas focus from scrolling the clipped display back into view.
+  const inset = key => Math.min(160, Math.max(0, parseInt(q.get(key), 10) || 0));
+  const top = inset('frame'), bottom = inset('panel');
+  Object.assign(document.getElementById('screen').style, {
+    position: 'fixed', left: '0', top: -top + 'px', height: 'calc(100% + ' + (top + bottom) + 'px)'
+  });
+}"""
+
+_PREPARE_VIEW = r"""
+import os, sys, tempfile
+from pathlib import Path
+page = Path('/usr/share/novnc/easycc.html')
+if page.is_symlink() or not page.is_file():
+    sys.exit(25)
+old = page.read_text()
+if 'const browserView =' not in old:
+    prefix = "document.title = (name ? name + ' ' : '') + "
+    title = next((line for line in old.splitlines() if line.startswith(prefix)), None)
+    if not title:
+        sys.exit(25)
+    new = old.replace(title, sys.argv[1], 1)
+    for label in ('桌面', '浏览器'):
+        new = new.replace(f'<title>{label}</title>', '<title>easyCC</title>')
+        new = new.replace(f'正在打开{label}…</span>', '正在连接…</span>')
+    with tempfile.NamedTemporaryFile('w', dir=page.parent, delete=False) as tmp:
+        tmp.write(new)
+        os.fchmod(tmp.fileno(), 0o644)
+    os.replace(tmp.name, page)
+"""
+
+# Activate the selected browser on the shared display. The guest provides
+# libX11 and Openbox but neither wmctrl nor xdotool is in released images.
+_FOCUS_BROWSER = r"""
+import ctypes as c, os, subprocess, sys, time
+from functools import lru_cache
+
+os.chdir(os.environ['HOME'])
+engine = sys.argv[1]
+classes = {b'google-chrome', b'google-chrome-stable', b'chromium'} if engine == 'chrome' else {b'firefox', b'firefox-esr'}
+x = c.CDLL('libX11.so.6')
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = c.c_ulong
+# Windows can disappear between listing and inspection.
+ignore = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)(lambda *_: 0)
+x.XSetErrorHandler(ignore)
+for _ in range(40):
+    display = c.c_void_p(x.XOpenDisplay(None))
+    if display:
+        break
+    time.sleep(.1)
+else:
+    sys.exit(20)
+root = x.XDefaultRootWindow(display)
+
+@lru_cache(None)
+def atom(key):
+    return x.XInternAtom(display, key.encode(), 0)
+
+def prop(window, key):
+    kind, fmt, count, rest, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+    x.XGetWindowProperty(display, window, atom(key), 0, 1024, 0, 0,
+                         *map(c.byref, (kind, fmt, count, rest, data)))
+    if not data:
+        return []
+    try:
+        if fmt.value == 8:
+            return c.string_at(data, count.value).lower().split(b'\0')
+        if fmt.value == 32:
+            return c.cast(data, c.POINTER(c.c_ulong))[:count.value]
+        return []
+    finally:
+        x.XFree(data)
+
+def find():
+    for w in reversed(prop(root, '_NET_CLIENT_LIST_STACKING')):
+        if classes.intersection(prop(w, 'WM_CLASS')) and atom('_NET_WM_WINDOW_TYPE_NORMAL') in prop(w, '_NET_WM_WINDOW_TYPE'):
+            return w
+
+def send(w, key, *values):
+    # XClientMessageEvent, padded to sizeof(XEvent) on Linux.
+    event = (c.c_long * 24)(33, 0, 1, display.value, w, atom(key), 32, *values)
+    x.XSendEvent(display, root, 0, (1 << 19) | (1 << 20), c.byref(event))
+
+started = False
+begin = time.monotonic()
+deadline = begin + 18
+while time.monotonic() < deadline:
+    w = find()
+    if w:
+        x.XMapRaised(display, w)
+        send(w, '_NET_WM_STATE', 1, atom('_NET_WM_STATE_MAXIMIZED_VERT'), atom('_NET_WM_STATE_MAXIMIZED_HORZ'), 2)
+        send(w, '_NET_ACTIVE_WINDOW', 2, 0)
+        x.XFlush(display)
+        for _ in range(20):
+            time.sleep(.05)
+            if prop(root, '_NET_ACTIVE_WINDOW') == [w]:
+                area = prop(root, '_NET_WORKAREA')
+                height = x.XDisplayHeight(display, 0)
+                bottom = height - area[3] if len(area) >= 4 and area[1] == 0 else 0
+                frame = prop(w, '_NET_FRAME_EXTENTS')
+                top = frame[2] if len(frame) == 4 else 0
+                print(bottom if 0 < bottom <= 160 else 0, top if 0 < top <= 80 else 0)
+                sys.exit(0)
+    elif not started:
+        # A keeper or an open-link request may already be starting the app.
+        process = 'chrome' if engine == 'chrome' else 'firefox(-bin)?'
+        # Chrome may keep background processes after its last window closes.
+        background = engine == 'chrome' and time.monotonic() - begin > 5
+        if background or subprocess.call(['pgrep', '-u', str(os.getuid()), '-x', process], stdout=subprocess.DEVNULL):
+            subprocess.Popen(['/usr/local/bin/cbox-browser'], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            started = True
+    time.sleep(.15)
+sys.exit(22)
+"""
+
+
+def prepare_browser(name):
+    if FAKE:
+        return {"ok": True, "panel": 0, "frame": 0}
+    # Only the packaged viewer needs root. Run all display and browser
+    # operations as dev, with the lock closed before launching Firefox.
+    script = r"""
+set -eu
+python3 -I -B -c "$1" "$2" || exit 25
+exec runuser -u dev -- env -i HOME=/home/dev USER=dev DISPLAY=:1 LANG=en_US.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin \
+    bash -c 'source /usr/local/lib/cbox/browser.sh
+    exec flock -w 2 -E 21 -o /tmp/.easycc-browser-open.lock python3 -I -B -c "$1" "$(cbox_engine)"' _ "$3"
+"""
+    code, out = rt_exec(name, ["bash", "-c", script, "_", _PREPARE_VIEW, _BROWSER_VIEW, _FOCUS_BROWSER], timeout=30)
+    if not code:
+        dims = re.fullmatch(r"([0-9]{1,3}) ([0-9]{1,2})", out)
+        return {"ok": True, "panel": int(dims[1]) if dims else 0, "frame": int(dims[2]) if dims else 0}
+    messages = {20: "图形服务尚未就绪，请稍后再试", 21: "浏览器正在打开，请稍后再试",
+                22: "未能激活浏览器窗口，请打开桌面检查浏览器状态", 25: "浏览器显示组件未就绪，请检查环境镜像"}
+    return {"ok": False, "message": messages.get(code, "无法打开环境浏览器，请检查环境运行状态")}
+
+
 def screen_sharing(name):
     """Offer the local VNC display to the Mac viewer for a single session."""
     if not IS_MAC or runtime() != "vm" or "easycc-" + name not in running_names()[0]:
@@ -3923,6 +4067,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, clone_env(name, b))
             if act == "terminal":
                 return self.send(200, open_terminal(name, b.get("what", "shell")))
+            if act == "prepare-browser":
+                return self.send(200, prepare_browser(name))
             if act == "prepare-desktop":
                 return self.send(200, prepare_dev_desktop(name))
             if act == "native-desktop":

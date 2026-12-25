@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>桌面</title>
+<title>easyCC</title>
 <style>
 html,body{margin:0;height:100%;background:#141416;overflow:hidden}
 #screen{width:100%;height:100%}
@@ -15,15 +15,25 @@ html,body{margin:0;height:100%;background:#141416;overflow:hidden}
 </head>
 <body>
 <div id="screen"></div>
-<div id="msg"><i></i><span id="msgT">正在打开桌面…</span></div>
+<div id="msg"><i></i><span id="msgT">正在连接…</span></div>
 <script type="module">
-// easyCC 环境浏览器：只显示环境里的 Firefox，不要 noVNC 的工具条。
+// 浏览器和桌面共用环境会话及剪贴板。
 // 网址参数：password（VNC 密码）、name（环境名，窗口标题显示「环境名 浏览器」）
 import RFB from './core/rfb.js';
 
 const q = new URLSearchParams(location.search);
 const name = q.get('name') || '';
-document.title = (name ? name + ' ' : '') + '桌面';
+const browserView = q.get('view') === 'browser';
+document.title = (name ? name + ' ' : '') + (browserView ? '浏览器' : '桌面');
+if (browserView) {
+  document.getElementById('msgT').textContent = '正在打开浏览器…';
+  // Keep canvas focus from scrolling the clipped display back into view.
+  const inset = key => Math.min(160, Math.max(0, parseInt(q.get(key), 10) || 0));
+  const top = inset('frame'), bottom = inset('panel');
+  Object.assign(document.getElementById('screen').style, {
+    position: 'fixed', left: '0', top: -top + 'px', height: 'calc(100% + ' + (top + bottom) + 'px)'
+  });
+}
 const url = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/websockify';
 const msg = document.getElementById('msg'), msgT = document.getElementById('msgT');
 // 在 easyCC.app 里：剪贴板交给原生外壳读写（WebKit 不让网页随便读剪贴板）
