@@ -90,44 +90,126 @@ def can_set_dns(node):
         return "." in node["server"] and not node["server"].lower().rstrip(".").endswith((".local", ".localhost"))
 
 
-def _node_dns():
-    """Use only the active Verge upstream resolver settings for node names.
-
-    No DNS listener, fake IP, routing rules, proxy selectors or scripts are imported.
-    """
-    try:
-        path = next(clash_dirs()) / "clash-verge.yaml"
-        dns = _load(path).get("dns")
-        if not isinstance(dns, dict) or dns.get("enable") is not True:
-            return {}
-        values = dns.get("proxy-server-nameserver") or dns.get("nameserver")
-        if not isinstance(values, list):
-            return {}
-        servers = []
-        for value in values:
-            if not isinstance(value, str) or len(value) > 256:
-                continue
-            if re.fullmatch(r"(?:https://[A-Za-z0-9.-]+(?::[0-9]+)?/dns-query|(?:tls|tcp|udp)://[A-Za-z0-9.-]+(?::[0-9]+)?|[0-9.]+)", value) is None:
+def _resolvers(values, *, bootstrap=False, policy=False):
+    """Allow public DNS endpoints, excluding userinfo, queries and proxy selectors."""
+    servers = []
+    if isinstance(values, str):
+        values = [values]
+    for value in values if isinstance(values, list) else ():
+        if not isinstance(value, str) or len(value) > 256:
+            continue
+        # A subscription may explicitly disable verification for its own DoH
+        # transport. Never propagate this option to the proxy or HTTPS tests.
+        value = value.removesuffix("#DIRECT")
+        endpoint = value.removesuffix("#skip-cert-verify=true")
+        if endpoint != value and not (policy and endpoint.startswith("https://")):
+            continue
+        if value in ("system", "system://"):
+            servers.append("system")
+        else:
+            if not re.fullmatch(r"(?:https://[A-Za-z0-9.-]+(?::[0-9]+)?/dns-query(?:/[A-Za-z0-9_.~-]+)?|"
+                                r"(?:tls|quic|tcp|udp)://[A-Za-z0-9.-]+(?::[0-9]+)?|[0-9.]+(?::[0-9]+)?)", endpoint):
                 continue
             addr = urlsplit(value if "://" in value else "udp://" + value)
-            if not addr.hostname or addr.port == 0:
+            try:
+                if not addr.hostname or addr.port == 0:
+                    continue
+            except ValueError:
                 continue
             try:
                 ip = ipaddress.ip_address(addr.hostname)
             except ValueError:
-                if addr.scheme not in ("https", "tls") or "." not in addr.hostname:
+                if (bootstrap or addr.scheme not in ("https", "tls", "quic")
+                        or not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", addr.hostname)
+                        or addr.hostname.endswith((".local", ".localhost"))):
                     continue
             else:
                 if not ip.is_global or ip.is_multicast:
                     continue
             servers.append(value)
-        if servers:
-            return {"enable": True, "ipv6": False, "enhanced-mode": "redir-host",
-                    "default-nameserver": ["system"], "nameserver": ["system"],
-                    "proxy-server-nameserver": servers[:4]}
-    except (OSError, ValueError, StopIteration, TypeError, RecursionError, yaml.YAMLError):
-        pass
-    return {}
+        if len(servers) == 4:
+            break
+    return servers
+
+
+def _dns_sources(directory=None):
+    # Verge may remove subscription DNS when generating its runtime config.
+    # Never inspect profiles other than the one identified by profiles.yaml.
+    directory = directory or next(clash_dirs(), None)
+    if directory is None:
+        return
+    errors = (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError)
+    try:
+        active = _active_profile(directory)
+    except errors:
+        active = None
+    runtime = directory / "clash-verge.yaml"
+    if not runtime.is_file():
+        runtime = next((directory / f for f in ("config.yaml", "config.yml") if (directory / f).is_file()), None)
+    for path in (runtime, active):
+        if path is None:
+            continue
+        try:
+            dns = _load(path).get("dns")
+        except errors:
+            continue
+        if isinstance(dns, dict):
+            yield dns
+
+
+def _policy_matches(pattern, hostname):
+    # Mihomo '*' matches exactly one label, '+.' includes the root, '.' excludes it.
+    labels = hostname.lower().rstrip(".").split(".")
+    suffix = pattern.startswith(("+.", "."))
+    parts = pattern.split(".")[1:] if suffix else pattern.split(".")
+    if len(labels) < len(parts) or (not suffix and len(labels) != len(parts)):
+        return False
+    if pattern.startswith(".") and len(labels) == len(parts):
+        return False
+    return all(p == "*" or h == p for h, p in zip(reversed(labels), reversed(parts)))
+
+
+def _node_dns(server=None, *, directory=None):
+    """Let Mihomo apply domain precedence, exclusively to first-hop DNS queries."""
+    sources = list(_dns_sources(directory))
+
+    def first(field, **kwargs):
+        for dns in sources:
+            if field == "nameserver" and dns.get("enable") is False:
+                continue
+            values = _resolvers(dns.get(field), **kwargs)
+            if values:
+                return values
+        return []
+
+    servers = first("proxy-server-nameserver") or first("nameserver")
+    policy = {}
+    for field in ("proxy-server-nameserver-policy", "nameserver-policy"):
+        for dns in sources:
+            rules = dns.get(field)
+            if not isinstance(rules, dict):
+                continue
+            for patterns, raw in rules.items():
+                if not isinstance(patterns, str) or ":" in patterns:
+                    continue
+                values = _resolvers(raw, policy=True)
+                if not values:
+                    continue
+                for item in patterns.split(","):
+                    pattern = item.strip().lower()
+                    if len(pattern) > 253 or not re.fullmatch(
+                            r"(?:\+?\.)?(?:[a-z0-9_-]+|\*)(?:\.(?:[a-z0-9_-]+|\*))*", pattern):
+                        continue
+                    if server is None or _policy_matches(pattern, str(server)):
+                        policy.setdefault(pattern, values)
+    if not servers and not policy:
+        return {}
+    result = {"enable": True, "ipv6": False, "enhanced-mode": "redir-host",
+              "default-nameserver": first("default-nameserver", bootstrap=True) or ["system"],
+              "nameserver": ["system"], "proxy-server-nameserver": servers or ["system"]}
+    if policy:
+        result["proxy-server-nameserver-policy"] = policy
+    return result
 
 
 # Windows executable integrity is checked both at provisioning and at every launch.
@@ -260,7 +342,11 @@ def _legacy_bin(root, *, native=None):
     folder.mkdir(mode=0o700, exist_ok=True)
     launcher = folder / "mihomo"
     # The legacy forwarder builds its own config before invoking this launcher.
-    # Limit address racing to the existing single-node listener.
+    # Read the current policy at launch. Never persist private DoH path tokens
+    # in the component directory, and use the exact same filter as tests.
+    module = Path(__file__).absolute().parent
+    vendor = Path(yaml.__file__).absolute().parents[2]
+    directory = next(clash_dirs(), None)
     script = """#!/usr/bin/python3 -I
 import hashlib, json, os, sys
 from pathlib import Path
@@ -273,9 +359,17 @@ if cfg.get("rules") != ["MATCH,EASYCC_NODE"] or len(cfg["proxies"]) != 1:
 cfg["tcp-concurrent"] = True
 if "dns" not in cfg:
     key = hashlib.sha256(json.dumps(cfg["proxies"][0], sort_keys=True).encode()).hexdigest()
-    dns = json.loads((Path(__file__).resolve().parent / "dns.json").read_text())
     if (root / "node-dns" / key).is_file():
         dns = """ + repr(_DOH) + """
+    else:
+        module, vendor, directory = """ + repr((str(module), str(vendor), str(directory or ""))) + """
+        if module.endswith(".zip"):
+            with open(module, "rb") as bundle:
+                if hashlib.file_digest(bundle, "sha256").hexdigest() != Path(module).stem:
+                    sys.exit(1)
+        sys.path[:0] = [module, vendor]
+        from cbox_clash import _node_dns
+        dns = _node_dns(cfg["proxies"][0].get("server"), directory=Path(directory)) if directory else {}
     if dns:
         cfg["dns"] = dns
 """
@@ -288,7 +382,6 @@ if "dns" not in cfg:
 os.environ.update(QUIC_GO_DISABLE_GSO="1", QUIC_GO_DISABLE_ECN="1")
 os.execv(root / "mihomo", ["mihomo", *args])
 """
-    _atomic_text(folder / "dns.json", json.dumps(_node_dns()))
     _atomic_text(launcher, script, executable=True)
     return folder
 
@@ -634,7 +727,7 @@ def config(node, port, user, password, *, node_doh=None):
             node_doh = dns_marker(node).is_file()
         if node_doh and not can_set_dns(node):
             raise ValueError(MISSING)
-        dns = _DOH if node_doh else _node_dns()
+        dns = _DOH if node_doh else _node_dns(node.get("server"))
         if dns or node_doh is not None:
             # Explicitly override a previously saved choice during a draft test.
             result["dns"] = dns or {"enable": False}
@@ -810,8 +903,19 @@ def activate(host, diagnose=False, *, node_doh=None):
             trace("中转地址为 IP，无需 DNS")
         except ValueError:
             dns = cfg.get("dns", {})
-            source = "阿里加密 DNS" if dns == _DOH else "Clash 节点 DNS" if dns.get("enable") else "系统 DNS"
+            if dns.get("proxy-server-nameserver-policy"):
+                count = len({url for group in dns["proxy-server-nameserver-policy"].values() for url in group})
+                source = "Clash 订阅专用 DNS · 命中域名规则（%d 个解析器）" % count
+            elif dns is _DOH:
+                source = "阿里加密 DNS · 手动覆盖"
+            elif dns.get("enable"):
+                source = "Clash 节点 DNS"
+            else:
+                source = "系统 DNS"
             trace("中转地址为域名 · 使用" + source)
+            if any(url.endswith("#skip-cert-verify=true")
+                   for group in dns.get("proxy-server-nameserver-policy", {}).values() for url in group):
+                trace("订阅指定的 DoH 解析器跳过证书校验 · HTTPS 测试仍校验证书")
         if node["type"] in ("anytls", "hysteria2"):
             trace("中转传输 · " + ("TCP" if node["type"] == "anytls" else "QUIC / UDP"))
         if diagnose:

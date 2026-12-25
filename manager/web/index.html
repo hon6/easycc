@@ -897,8 +897,8 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
         <button class="btn sm" type="button" id="pxNative">启用 Windows 原生中转</button>
       </div>
       <div id="pxDnsBox" hidden>
-        <label class="row"><input type="checkbox" class="cb" id="pxDoh">用阿里加密 DNS 解析中转节点域名</label>
-        <div class="help">仅用于该节点。测试时临时生效，保存后共用此节点的环境下次启动时生效。</div>
+        <label class="row"><input type="checkbox" class="cb" id="pxDoh">改用阿里加密 DNS（覆盖订阅规则）</label>
+        <div class="help"><span id="pxDnsAuto">默认优先使用 Clash 订阅的节点 DNS 规则。</span> 保存后，共用该节点的环境下次启动时生效。</div>
       </div>
       <div id="pxNativeState" class="help" role="status"></div>
       <div class="help">Mihomo 1.19.36 · <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/LICENSE" target="_blank" rel="noopener">许可</a> · <a href="https://easycc.betac.cn/releases/components/mihomo/1.19.36/source.tar.gz" target="_blank" rel="noopener">源码</a></div>

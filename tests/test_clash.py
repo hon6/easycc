@@ -155,6 +155,103 @@ items:
         self.assertEqual(cfg["rules"], ["MATCH,EASYCC_NODE"])
         self.assertNotIn("token", str(cfg))
 
+    def test_active_subscription_policies_reach_gateway_and_manager(self):
+        import subprocess
+        self.file.write_text(self.data + "dns: {enable: false}\n")
+        folder = self.directory / "profiles"
+        folder.mkdir()
+        index = self.directory / "profiles.yaml"
+        index.write_text("current: one\nitems: [{uid: one, file: active.yaml}, {uid: two, file: other.yaml}]")
+        (folder / "active.yaml").write_text(self.data + """dns:
+  enable: true
+  listen: 0.0.0.0:53
+  enhanced-mode: fake-ip
+  default-nameserver: [1.1.1.1, 127.0.0.1]
+  nameserver: [9.9.9.9]
+  nameserver-policy:
+    '+.invalid,other.test': '8.8.8.8:5353'
+    'example.invalid': 1.0.0.1
+    'geosite:cn': 8.8.4.4
+  proxy-server-nameserver-policy:
+    'EXAMPLE.INVALID': [https://resolver.example/dns-query, 'tls://1.1.1.1:853']
+""")
+        (folder / "other.yaml").write_text("dns: {enable: true, nameserver: [8.8.4.4]}")
+        node = next(iter(clash.nodes().values()))
+        cfg = clash.config(node, 1080, "a", "b")
+        dns = cfg.pop("dns")
+        expected = {"+.invalid": ["8.8.8.8:5353"], "example.invalid": [
+            "https://resolver.example/dns-query", "tls://1.1.1.1:853"]}
+        self.assertEqual(dns["proxy-server-nameserver-policy"], expected)
+        self.assertEqual(dns["default-nameserver"], ["1.1.1.1"])
+        self.assertEqual(dns["nameserver"], ["system"])
+        self.assertEqual(dns["proxy-server-nameserver"], ["9.9.9.9"])
+        self.assertNotIn("listen", dns)
+        self.assertNotIn("fake-ip", str(dns))
+        self.assertNotIn("8.8.4.4", str(dns))
+        self.assertNotIn("resolver.example", str(clash.options()))
+        root = clash._component_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "mihomo").write_text("#!/bin/sh\nexit 0\n")
+        (root / "mihomo").chmod(0o700)
+        path = self.directory / "legacy.json"
+        path.write_text(json.dumps(cfg))
+        subprocess.run([clash._legacy_bin(root) / "mihomo", "-f", path], check=True)
+        legacy = json.loads(path.read_text())["dns"]
+        for pattern, value in expected.items():
+            self.assertEqual(legacy["proxy-server-nameserver-policy"][pattern], value)
+        self.assertEqual(clash.config(node, 1080, "a", "b", node_doh=True)["dns"], clash._DOH)
+        index.write_text("current: two\nitems: [{uid: two, file: other.yaml}]")
+        self.assertNotIn("proxy-server-nameserver-policy", clash._node_dns(node["server"]))
+
+    def test_dns_policy_matches_label_boundaries_and_rejects_untrusted_values(self):
+        self.file.write_text(self.data + """dns:
+  nameserver-policy:
+    '+.example.org': 'tcp://1.1.1.1:5553'
+    '*.example.org': ['tls://resolver.example', 'https://user:token@dns.example/dns-query']
+    '.example.org': '8.8.8.8'
+    'other.example.org': ['127.0.0.1', '10.0.0.1', '1.1.1.1:99999', 'https://x.invalid/dns-query#group']
+""")
+        def rules(host):
+            return clash._node_dns(host).get("proxy-server-nameserver-policy", {})
+        self.assertEqual(rules("example.org"), {"+.example.org": ["tcp://1.1.1.1:5553"]})
+        self.assertEqual(rules("badexample.org"), {})
+        self.assertEqual(set(rules("a.b.example.org")), {"+.example.org", ".example.org"})
+        one = rules("OTHER.Example.org.")
+        self.assertEqual(one["*.example.org"], ["tls://resolver.example"])
+        self.assertNotIn("other.example.org", one)
+        self.assertNotIn("token", str(one))
+        self.assertEqual(clash._node_dns("one.example.org")["proxy-server-nameserver"], ["system"])
+
+    def test_private_doh_ids_are_scoped_to_the_matched_rule(self):
+        urls = ["https://%s:2096/dns-query/test-only-opaque-id#skip-cert-verify=true" % host
+                for host in ("resolver.example", "1.1.1.1", "other.example", "8.8.8.8")]
+        node = dict(name="Example", type="hysteria2", server="one.relay.test", port=443, password="test")
+        self.file.write_text(json.dumps({"proxies": [node], "dns": {"nameserver-policy": {
+            "+.relay.test": urls + ["https://invalid.example/dns-query#other"],
+            "+.elsewhere.test": ["https://resolver.example/dns-query/different-id"]}}}))
+        cfg = clash.config(node, 1080, "a", "b")
+        self.assertEqual(cfg["dns"]["proxy-server-nameserver-policy"], {"+.relay.test": urls})
+        self.assertNotIn("skip-cert-verify", cfg["proxies"][0])
+        self.assertEqual(clash._resolvers(urls), [])
+        self.assertNotIn("opaque-id", str(clash.options()))
+        root = clash._component_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "mihomo").touch(mode=0o700)
+        launcher = clash._legacy_bin(root) / "mihomo"
+        self.assertNotIn("opaque-id", launcher.read_text())
+        self.assertFalse((launcher.parent / "dns.json").exists())
+        key = next(iter(clash.nodes()))
+        def launch():
+            with patch.object(clash, "ready", return_value=True), patch.object(clash.subprocess, "Popen") as popen:
+                popen.return_value.poll.return_value = None
+                with clash.activate(clash.reference(key)["host"]):
+                    return {"ok": True}
+        lines = str(clash.traced("9"*32, launch, "test")["trace"])
+        self.assertIn("4 个解析器", lines)
+        self.assertIn("跳过证书校验", lines)
+        for private in ("opaque-id", "relay.test", "resolver.example", "1.1.1.1"):
+            self.assertNotIn(private, lines)
+
     def test_node_doh_requires_matching_full_test_and_is_used_by_legacy_launcher(self):
         import subprocess
         self.file.write_text(self.data)
@@ -328,6 +425,21 @@ class ConnectionLogTests(unittest.TestCase):
         self.assertNotIn("secret", str(result["trace"]))
         with patch.object(clash.time, "monotonic", return_value=float("inf")):
             self.assertEqual(clash.trace_lines(key), [])
+
+    def test_landing_general_failure_is_not_a_relay_or_auth_error(self):
+        route = {"host":"private.example","port":1080,"user":"account","pass":"secret",
+                 "relay":{"host":"127.0.0.1","port":12222}}
+        def action():
+            with patch.object(manager.socket, "create_connection") as dial:
+                dial.return_value.recv.side_effect = [b"\x05\x00", b"\x05\x00\x00\x01", bytes(6),
+                                                       b"\x05\x02", b"\x01\x00", b"\x05\x01\x00\x01"]
+                with self.assertRaisesRegex(ValueError, "落地到目标.*错误码 1"):
+                    manager._tunnel(route, "target.example", 443)
+                dial.assert_called_once()
+            return {"ok":False}
+        logs = str(clash.traced("3"*32, action, "test")["trace"])
+        self.assertIn("落地到目标 · SOCKS5 服务器通用故障（错误码 1）", logs)
+        self.assertNotIn("secret", logs)
 
     def test_trace_separates_relay_and_landing_and_redacts_password(self):
         route = {"host":"private.example","port":1080,"user":"account","pass":"secret",
