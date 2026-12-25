@@ -66,13 +66,29 @@ def _legacy_link():
         tmp.unlink(missing_ok=True)
 
 
+def _legacy_bin(root):
+    # 0.10.5/6 forwarders clear the child environment. Apply the same WSL QUIC
+    # settings at the private component entry point without changing system PATH.
+    folder = root / "wsl"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    launcher = folder / "mihomo"
+    script = ('#!/bin/sh\nexport QUIC_GO_DISABLE_GSO=1 QUIC_GO_DISABLE_ECN=1\n'
+              'exec "${0%/*}/../mihomo" "$@"\n')
+    if not launcher.exists() or launcher.read_text() != script:
+        with tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False) as f:
+            f.write(script)
+        os.chmod(f.name, 0o700)
+        os.replace(f.name, launcher)
+    return folder
+
+
 def forwarder_env(env):
     if os.environ.get("EASYCC_WSL") != "1":
         return
     root = _component_dir()
     if os.access(root / "mihomo", os.X_OK):
-        env["PATH"] = str(root) + os.pathsep + env.get("PATH", "")
         try:
+            env["PATH"] = str(_legacy_bin(root)) + os.pathsep + env.get("PATH", "")
             _legacy_link()
         except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
             # The original forwarder keeps the network offline if the node is missing.
@@ -255,8 +271,37 @@ def ready(port, user, password):
             return reader.read(2) == bytes([1, 0])
 
 
+def _diagnosis(line, protocol):
+    # Keep only a fixed classification. Never store the raw diagnostic, host or account.
+    message = line.lower()
+    if "dial easycc_node" not in message or "error:" not in message:
+        return ""
+    detail = message.split("error:", 1)[1]
+    for patterns, reason in (
+        (("dns resolve", "no such host", "lookup ", "couldn't find ip"), "中转节点域名解析失败，请检查 WSL 网络和节点地址"),
+        (("authentication failed", "unauthorized", "invalid password"), "中转节点认证失败，请刷新订阅后重新选择节点"),
+        (("x509:", "certificate", "tls handshake"), "中转节点 TLS 验证失败，请检查节点域名、证书和系统时间"),
+        (("network is unreachable", "no route to host"), "中转节点网络不可达，请检查 WSL 网络"),
+        (("connection refused",), "中转连接被拒绝，请检查节点和端口"),
+        (("deadline exceeded", "timeout", "timed out", "no recent network activity"),
+         "中转连接超时，请检查 WSL 的 UDP 连通性，或换用 TCP 节点测试"
+         if protocol in ("hysteria", "hysteria2", "tuic") else "中转连接超时，请检查所选节点和端口"),
+    ):
+        if any(text in detail for text in patterns):
+            return protocol.upper() + " · " + reason
+    return ""
+
+
+def _read_warnings(proc, protocol):
+    with proc.stdout as output:
+        for line in output:
+            reason = _diagnosis(line.decode("utf-8", errors="replace"), protocol)
+            if reason:
+                proc.relay_error = reason
+
+
 @contextlib.contextmanager
-def activate(host):
+def activate(host, diagnose=False):
     if not host or not host.endswith(SUFFIX):
         yield None, None
         return
@@ -270,11 +315,20 @@ def activate(host):
         port = temp.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="easycc-node-") as d:
         path = Path(d) / "config.yaml"
-        path.write_text(json.dumps(config(node, port, user, password)), encoding="utf-8")
+        cfg = config(node, port, user, password)
+        if diagnose:
+            cfg["log-level"] = "warning"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
         path.chmod(0o600)
-        proc = subprocess.Popen([binary, "-d", d, "-f", str(path)], cwd=d,
-                                env={"HOME": d, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env = {"HOME": d, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        if os.environ.get("EASYCC_WSL") == "1":
+            env.update(QUIC_GO_DISABLE_GSO="1", QUIC_GO_DISABLE_ECN="1")
+        proc = subprocess.Popen([binary, "-d", d, "-f", str(path)], cwd=d, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if diagnose else subprocess.DEVNULL,
+                                stderr=subprocess.STDOUT if diagnose else subprocess.DEVNULL)
+        proc.relay_error = ""
+        if diagnose:
+            threading.Thread(target=_read_warnings, args=(proc, node["type"]), daemon=True).start()
         try:
             for _ in range(70):
                 if proc.poll() is not None:

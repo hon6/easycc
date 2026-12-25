@@ -1854,40 +1854,66 @@ def check_udp(px):
             raise ValueError("UDP 探测未收到有效响应")
 
 
-def _tunnel(px, host, port, timeout=10):
-    """经代理打通到 host:port 的 TCP 隧道，返回 (socket, 握手耗时 ms)"""
-    t0 = time.time()
-    if px.get("relay"):
-        s, _ = _tunnel(px["relay"], px["host"], int(px["port"]), timeout)
+def _socks_address(host):
+    # Match the NIC gateway. Numeric addresses must not be sent as domain names.
+    import ipaddress
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        domain = host.encode("idna")
+        if not 0 < len(domain) <= 255:
+            raise ValueError("目标域名长度无效")
+        return bytes([3, len(domain)]) + domain
+    return bytes([1 if address.version == 4 else 4]) + address.packed
+
+
+def _tunnel(px, host, port, timeout=10, *, is_relay=False):
+    """经指定链路建立隧道。中转失败时绝不尝试直连落地或目标。"""
+    t0 = time.monotonic()
+    chained = px.get("relay")
+    if chained:
+        s, _ = _tunnel(chained, px["host"], int(px["port"]), timeout, is_relay=True)
     else:
         s = socket.create_connection((px["host"], int(px["port"])), timeout=timeout)
-    s.settimeout(timeout)
-    if px.get("type", "socks5") == "socks5":
-        _socks_login(s, px)
-        h = host.encode()
-        s.sendall(b"\x05\x01\x00\x03" + bytes([len(h)]) + h + port.to_bytes(2, "big"))
-        head = _recv_exact(s, 4)
-        if head[1] != 0:
-            raise ValueError("代理拒绝连接目标（错误码 %d）" % head[1])
-        n = 4 if head[3] == 1 else 16 if head[3] == 4 else _recv_exact(s, 1)[0]
-        _recv_exact(s, n + 2)
-    else:
-        req = "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n" % (host, port, host, port)
-        if px.get("user"):
-            req += "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(("%s:%s" % (px["user"], px.get("pass", ""))).encode()).decode()
-        s.sendall((req + "\r\n").encode())
-        data = b""
-        while b"\r\n\r\n" not in data:
-            c = s.recv(4096)
-            if not c:
-                raise ConnectionError("代理服务器提前断开")
-            data += c
-            if len(data) > 16384:
-                raise ValueError("响应过长")
-        line = data.split(b"\r\n", 1)[0].decode(errors="replace")
-        if line.split()[1:2] != ["200"]:
-            raise ValueError("代理返回 %s%s" % (line, "（用户名或密码错误）" if " 407" in line else ""))
-    return s, int((time.time() - t0) * 1000)
+    stage = "中转到落地" if chained else "中转入口" if is_relay else "代理入口"
+    try:
+        s.settimeout(timeout)
+        if px.get("type", "socks5") == "socks5":
+            _socks_login(s, px)
+            stage = "落地到目标" if chained else "中转到落地" if is_relay else "代理到目标"
+            s.sendall(bytes([5, 1, 0]) + _socks_address(host) + port.to_bytes(2, "big"))
+            head = _recv_exact(s, 4)
+            if head[0] != 5 or head[2] != 0 or head[3] not in (1, 3, 4):
+                raise ValueError("SOCKS5 响应无效")
+            if head[1] != 0:
+                raise ValueError("代理拒绝连接（错误码 %d）" % head[1])
+            n = 4 if head[3] == 1 else 16 if head[3] == 4 else _recv_exact(s, 1)[0]
+            _recv_exact(s, n + 2)
+        else:
+            req = "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n" % (host, port, host, port)
+            if px.get("user"):
+                req += "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(("%s:%s" % (px["user"], px.get("pass", ""))).encode()).decode()
+            s.sendall((req + "\r\n").encode())
+            data = b""
+            while b"\r\n\r\n" not in data:
+                c = s.recv(4096)
+                if not c:
+                    raise ConnectionError("代理服务器提前断开")
+                data += c
+                if len(data) > 16384:
+                    raise ValueError("响应过长")
+            status = data.split(b"\r\n", 1)[0].split()[1:2]
+            if status != [b"200"]:
+                raise ValueError("用户名或密码错误" if status == [b"407"] else "HTTP 代理拒绝连接")
+        return s, int((time.monotonic() - t0) * 1000)
+    except (OSError, ValueError) as exc:
+        s.close()
+        if isinstance(exc, socket.timeout):
+            raise ConnectionError(stage + " · 握手超时") from exc
+        if isinstance(exc, OSError):
+            hint = "未收到落地代理的握手回复，请检查中转能否访问落地端口及落地协议" if chained and stage == "中转到落地" else "握手期间连接断开"
+            raise ConnectionError(stage + " · " + hint) from exc
+        raise ValueError(stage + " · " + str(exc)) from exc
 
 
 def download_speed(px):
@@ -1918,18 +1944,28 @@ def download_speed(px):
 
 def check_proxy(px, verify_tls=False):
     try:
-        with cbox_clash.activate((px.get("relay") or {}).get("host")) as (relay, _):
+        with cbox_clash.activate((px.get("relay") or {}).get("host"), diagnose=True) as (relay, worker):
             if relay:
                 px = dict(px, relay=relay)
             result = _check_proxy(px)
-            if verify_tls and not FAKE and result["ok"] and not result.get("mbps"):
+            if not result["ok"] and worker and worker.relay_error:
+                result["error"] = worker.relay_error
+            if verify_tls and not FAKE and not result.get("mbps"):
+                # A failed geolocation lookup is not proof that the route is down.
+                # Verify HTTPS over the same full chain, never via a direct connection.
+                if not result["ok"] and (worker and worker.relay_error or "用户名或密码错误" in result["error"]):
+                    return result
                 import ssl
                 try:
-                    sock, _ = _tunnel(px, "1.1.1.1", 443, timeout=6)
+                    sock, latency = _tunnel(px, "1.1.1.1", 443, timeout=7)
                     with sock, ssl.create_default_context().wrap_socket(sock, server_hostname="1.1.1.1"):
                         pass
+                    if not result["ok"]:
+                        result.update(ok=True, error="", latency=latency, ip="出口未知",
+                                      country="", countryName="", city="", timezone="", isp="")
                 except (OSError, ValueError):
-                    return {"ok": False, "error": "HTTPS 连接验证失败，请检查代理或中转", "at": int(time.time())}
+                    if result["ok"]:
+                        result.update(ok=False, error="HTTPS 连接验证失败，请检查代理或中转")
             return result
     except (OSError, ValueError):
         return {"ok": False, "error": "独立中转不可用，请检查本机节点或重新选择", "at": int(time.time())}

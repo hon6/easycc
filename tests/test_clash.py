@@ -136,3 +136,27 @@ class WindowsClashTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clash._legacy_link()
         self.assertEqual(path.read_text(), "original")
+
+
+class RelayHandshakeTests(unittest.TestCase):
+    def test_literal_address_matches_gateway(self):
+        self.assertEqual(manager._socks_address("192.0.2.8"), bytes([1, 192, 0, 2, 8]))
+        self.assertEqual(manager._socks_address("::1"), bytes([4]) + bytes(15) + bytes([1]))
+        self.assertEqual(manager._socks_address("example.org"), b"\x03\x0bexample.org")
+
+    def test_redact_relay_errors(self):
+        for code, hint in [("authentication failed", "认证失败"), ("dns resolve failed", "域名解析"),
+                           ("context deadline exceeded", "UDP"), ("x509: invalid", "证书")]:
+            reason = clash._diagnosis("dial EASYCC_NODE secret error: " + code, "hysteria2")
+            self.assertIn(hint, reason)
+            self.assertNotIn("secret", reason)
+
+    def test_broken_exit_does_not_dial_direct(self):
+        px = {"host":"192.0.2.8","port":3000,"relay":{"host":"127.0.0.1","port":1090}}
+        with patch.object(manager.socket, "create_connection") as connect:
+            conn = connect.return_value
+            conn.recv.side_effect = [bytes([5, 0]), bytes([5, 0, 0, 1]), bytes(6), b""]
+            with self.assertRaisesRegex(ConnectionError, "中转到落地"):
+                manager._tunnel(px, "example.org", 443)
+            connect.assert_called_once_with(("127.0.0.1", 1090), timeout=10)
+            conn.close.assert_called_once()
