@@ -11,6 +11,65 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "manager"))
 import cbox_manager as m
 
 
+class LanDiscovery(unittest.TestCase):
+    def devices(self, output, *, mac=False, windows=False, bonjour=()):
+        addresses = [{"iface": "en0", "ip": "10.1.3.8"}, {"iface": "bridge0", "ip": "10.2.3.1"}]
+        with patch.multiple(m, IS_MAC=mac, IS_WSL=windows), patch.object(m, "lan_ips", return_value=addresses), \
+                patch.object(m, "_bonjour_peers", return_value=set(bonjour)) as discover, \
+                patch.object(m.subprocess, "run", return_value=Mock(stdout=output)) as command:
+            result = m.lan_devices()
+            if windows:
+                discover.assert_not_called()
+                self.assertEqual(command.call_args.args[0][0], m._LAN_PS)
+            else:
+                discover.assert_called_once_with({"10.1.3.8"})
+            return result["devices"]
+
+    def test_mac_filtered_sorted_merged(self):
+        rows = """? (10.1.3.10) at a:b:c:d:e:f on en0 ifscope [ethernet]
+? (10.1.3.10) at a:b:c:d:e:f on en0 ifscope [ethernet]
+? (10.1.3.11) at (incomplete) on en0 ifscope [ethernet]
+? (10.1.3.12) at a:b:c:d:e:f on utun0 ifscope [ethernet]
+? (10.1.3.13) at a:b:c:d:e:f on bridge0 ifscope [ethernet]
+? (10.1.3.8) at a:b:c:d:e:f on en0 ifscope [ethernet]
+? (10.1.3.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]"""
+        self.assertEqual(self.devices(rows, mac=True, bonjour=["10.1.3.2", "10.1.3.8", "10.1.3.10"]),
+                         [{"ip": "10.1.3.2", "mac": ""}, {"ip": "10.1.3.10", "mac": "0A:0B:0C:0D:0E:0F"}])
+
+    def test_windows_physical_adapter(self):
+        rows = """local 7 10.1.3.8
+peer 7 10.1.3.8 10-10-10-11-11-11
+peer 8 10.1.3.2 10-10-10-11-11-11
+peer 7 10.1.3.1 10-10-10-11-11-11
+peer 7 10.1.3.3 00-00-00-00-00-00"""
+        self.assertEqual(self.devices(rows, windows=True), [{"ip": "10.1.3.1", "mac": "10:10:10:11:11:11"}])
+
+    def test_linux_neighbors(self):
+        rows = """10.1.3.1 dev en0 lladdr 00:01:02:03:04:05 STALE
+10.1.3.2 dev en0 lladdr 00:01:02:03:04:05 FAILED
+10.1.3.3 dev docker0 lladdr 00:01:02:03:04:05 REACHABLE
+1.1.1.1 dev en0 lladdr 00:01:02:03:04:05 REACHABLE
+192.168.127.1 dev en0 lladdr 00:01:02:03:04:05 REACHABLE"""
+        self.assertEqual(self.devices(rows), [{"ip": "10.1.3.1", "mac": "00:01:02:03:04:05"}])
+
+    def test_bonjour_only_accepts_matching_local_replies(self):
+        sock = Mock()
+        answer = b"ab" + bytes.fromhex("8400 0000 0001 0000 0000")
+        sock.recvfrom.side_effect = [(answer, ("10.0.0.1", 5353)), (answer, ("8.8.8.8", 5353)),
+                                     (answer, ("10.0.0.2", 8000)), (b"cc"+answer[2:], ("10.0.0.3", 5353)),
+                                     TimeoutError()]
+        with patch.object(m.socket, "socket") as factory, patch.object(m.secrets, "token_bytes", return_value=b"ab"):
+            factory.return_value.__enter__.return_value = sock
+            self.assertEqual(m._bonjour_peers({"10.0.0.10"}), {"10.0.0.1"})
+            self.assertEqual(sock.sendto.call_args.args[1], ("224.0.0.251", 5353))
+
+    def test_unavailable_discovery_keeps_manual_entry(self):
+        with patch.object(m, "IS_WSL", False), patch.object(m, "lan_ips", return_value=[]), \
+                patch.object(m.subprocess, "run", side_effect=OSError):
+            self.assertFalse(m.lan_devices()["ok"])
+            self.assertEqual(m.lan_policy({"ips": "10.1.3.5"})["ips"], ["10.1.3.5"])
+
+
 class LanPolicy(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))

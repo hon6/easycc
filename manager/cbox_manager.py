@@ -4282,11 +4282,11 @@ _sub_srv = {"server": None, "port": 0}
 _VIRT_IF = re.compile(r"^(lo|bridge1\d\d|vmnet|vboxnet|docker|br-|veth|virbr|podman|cni|flannel|utun|tun|tap|wg|tailscale|zt|ipsec|ppp|awdl|llw|anpi|ap\d|gif|stf)")
 
 
-def lan_ips():
+def lan_ips(*, prefer_default=True):
     """本机在局域网里的 IPv4（排除回环、虚拟机/容器网桥、VPN 隧道、Clash 的假 IP 段）"""
     cands = []
     if IS_MAC or not shutil.which("ip"):
-        out = subprocess.run(["ifconfig"], capture_output=True, text=True).stdout if shutil.which("ifconfig") else ""
+        out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=None if prefer_default else 4).stdout if shutil.which("ifconfig") else ""
         iface = ""
         for line in out.splitlines():
             m = re.match(r"^(\S+?):? ", line)
@@ -4296,7 +4296,7 @@ def lan_ips():
             if m:
                 cands.append((iface, m.group(1)))
     else:
-        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True).stdout
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=None if prefer_default else 4).stdout
         for line in out.splitlines():
             m = re.match(r"^\d+:\s+(\S+)\s+inet (\d+\.\d+\.\d+\.\d+)", line)
             if m:
@@ -4309,6 +4309,8 @@ def lan_ips():
         if not (a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) or (a == 100 and 64 <= b <= 127)):
             continue                                   # 公网地址的网卡（少见）不拿来给手机用
         res.append({"iface": iface, "ip": ip})
+    if not prefer_default:
+        return res
     # 默认路由那块网卡排前面
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -4319,6 +4321,106 @@ def lan_ips():
     except OSError:
         pass
     return res
+
+
+_LAN_WIN_NEIGHBORS = r"""
+$ErrorActionPreference = 'Stop'
+$indices = @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | ForEach-Object { $_.ifIndex })
+Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object {
+    if ($indices -contains $_.InterfaceIndex) { "local $($_.InterfaceIndex) $($_.IPAddress)" }
+}
+Get-NetNeighbor -AddressFamily IPv4 | ForEach-Object {
+    if ($indices -contains $_.InterfaceIndex -and $_.State -in @('Reachable','Stale','Delay','Probe','Permanent')) {
+        "peer $($_.InterfaceIndex) $($_.IPAddress) $($_.LinkLayerAddress)"
+    }
+}
+"""
+
+
+def _bonjour_peers(addresses):
+    """Ask for Bonjour advertisements on local links, without resolving device names."""
+    if not addresses:
+        return set()
+    query_id = secrets.token_bytes(2)
+    # Legacy unicast mDNS query. Answers echo our ID and go back to the ephemeral port.
+    query = (query_id + b"\0\0\0\1" + bytes(6) +
+             b"\x09_services\x07_dns-sd\x04_udp\x05local\0\x00\x0c\x00\x01")
+    peers = set()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
+        sent = False
+        for address in addresses:
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address))
+                sock.sendto(query, ("224.0.0.251", 5353))
+                sent = True
+            except OSError:
+                continue
+        deadline = time.monotonic() + 1.5
+        while sent and len(peers) < 256:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                answer, (ip, port) = sock.recvfrom(2048)
+            except TimeoutError:
+                break
+            if (port == 5353 and len(answer) >= 12 and answer[:2] == query_id
+                    and answer[2] & 128 and answer[6:8] != b"\0\0" and _lan_ip(ip)):
+                peers.add(ip)
+    return peers
+
+
+def lan_devices():
+    """Offer local devices for manual selection, without changing access rules."""
+    bonjour = set()
+    try:
+        if IS_WSL:
+            cmd = [_LAN_PS, "-NoProfile", "-NonInteractive", "-Command", _LAN_WIN_NEIGHBORS]
+        else:
+            local = [(r["iface"].split("@")[0], r["ip"]) for r in lan_ips(prefer_default=False)
+                     if not r["iface"].startswith("bridge")]
+            cmd = ["/usr/sbin/arp", "-an"] if IS_MAC else ["ip", "-4", "neigh", "show"]
+            try:
+                bonjour = _bonjour_peers({ip for _, ip in local if _lan_ip(ip)})
+            except OSError:
+                pass
+        try:
+            output = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                                    timeout=6, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            if not bonjour:
+                raise
+            output = ""
+        if IS_WSL:
+            local = re.findall(r"^local (\d+) ([\d.]+)\s*$", output, re.M)
+            peers = re.findall(r"^peer (\d+) ([\d.]+) ([\da-fA-F-]+)\s*$", output, re.M)
+        else:
+            if IS_MAC:
+                peers = [(nic, ip, mac) for ip, mac, nic in re.findall(
+                    r"\(([\d.]+)\) at ([\da-fA-F:]+) on (\S+)", output)]
+            else:
+                peers = [(nic, ip, mac) for ip, nic, mac in re.findall(
+                    r"^([\d.]+) dev (\S+) lladdr ([\da-fA-F:]+) (?:REACHABLE|STALE|DELAY|PROBE|PERMANENT)\b",
+                    output, re.M)]
+    except (OSError, subprocess.SubprocessError):
+        return {"ok": False, "message": "无法读取本机设备列表，请手动输入 IP。"}
+    interfaces = {nic for nic, ip in local if _lan_ip(ip)}
+    own = {ip for _, ip in local}
+    found = {ip: "" for ip in bonjour - own}
+    for nic, ip, mac in peers:
+        if nic not in interfaces or ip in own or not _lan_ip(ip):
+            continue
+        if not re.fullmatch(r"[\da-fA-F]{1,2}(?:[:-][\da-fA-F]{1,2}){5}", mac):
+            continue
+        octets = bytes(int(part, 16) for part in re.split("[:-]", mac))
+        if octets[0] & 1 or not any(octets):
+            continue
+        found[ip] = octets.hex(":").upper()
+    return {"ok": True, "devices": [{"ip": ip, "mac": found[ip]}
+                                    for ip in sorted(found, key=ipaddress.IPv4Address)]}
 
 
 def _host_gateway_ips():
@@ -4806,6 +4908,8 @@ class Handler(BaseHTTPRequestHandler):
             if name and name not in env_names():
                 return self.send(400, {})
             return self.send(200, windows_browsers(name))
+        if path == "/api/lan/devices":
+            return self.send(200, lan_devices())
         if path == "/api/pick-folder":
             return self.send(200, pick_folder(b.get("start", ""), str(b.get("title") or "选择项目目录")[:40]))
         cancel = re.fullmatch(r"/api/jobs/([0-9a-f]{10})/cancel", path)

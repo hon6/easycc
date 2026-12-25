@@ -661,6 +661,12 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
 .lan-box .help,#pLan{font-size:var(--body-size);line-height:1.5;color:var(--mute)}
 .lan-box .f{margin-bottom:0}
 #eLanIPs{resize:vertical;min-height:66px;line-height:1.5;white-space:pre-wrap}
+#lanDevices:not(:empty){max-height:166px;overflow:auto;border:1px solid var(--line2);border-radius:var(--r-sm);margin-top:var(--sp-1)}
+#lanDevices label{display:flex;gap:var(--sp-2);align-items:center;padding:8px 10px;cursor:pointer;font-size:var(--body-size)}
+#lanDevices label:hover,#lanDevices label:has(:checked){background:var(--hover)}
+#lanDevices small{margin-left:auto;color:var(--mute);font-size:var(--small-size)}
+#lanSummary:not(:empty){margin-top:var(--sp-1)}
+#lanDevices:not(:empty)~#lanSummary{margin-bottom:var(--sp-1)}
 #pLan{margin-bottom:var(--sp-2);overflow-wrap:anywhere}
 </style>
 <script src="/qrcode.js"></script>
@@ -830,6 +836,8 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
         <div class="g2"><div class="f"><label>用户名</label><input class="in mono" id="eUser" autocomplete="off"></div><div class="f"><label>密码</label><input class="in mono" id="ePass" type="password" autocomplete="new-password"></div></div>
         <div class="f"><label>或粘贴整串地址</label><input class="in mono" id="eUrl" placeholder="socks5://user:pass@1.2.3.4:1080"></div>
       </div>
+      <div class="f" id="eRelayField" hidden><label for="eRelay">自定义中转（可选）</label>
+        <input class="in mono" id="eRelay" placeholder="socks5://用户名:密码@地址:端口" autocomplete="off" spellcheck="false"></div>
       <div class="row" style="margin:6px 0 12px"><button class="btn" id="bTest" onclick="testDrawerProxy()">检测代理</button><span class="c-mute" style="font-size:12px">按所选链路检测，下载 1 MiB 样本</span></div>
       <p class="help" id="offlineHint" hidden>仅使用本机桌面和文件。网卡没有外网出口，绑定代理后重启生效。</p><div id="testRes"></div>
     </div>
@@ -844,12 +852,13 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
         <div class="row"><b>局域网访问</b><span class="tag" id="eLanStatus"></span></div>
         <div class="row"><span>允许环境访问内网设备<br><span class="help">仅直连白名单 IP 的 TCP 服务，DNS 仍走原网关。</span></span><label class="switch"><input type="checkbox" id="eLanOut" aria-label="允许环境访问内网设备"><i></i></label></div>
         <div class="row"><span>允许内网设备访问环境<br><span class="help">仅共享手动映射的服务端口，地址见「端口」。</span></span><label class="switch"><input type="checkbox" id="eLanIn" aria-label="允许内网设备访问环境"><i></i></label></div>
-        <div class="f"><label for="eLanIPs">内网 IP 白名单 · 两个方向共用</label>
-          <textarea class="in mono" id="eLanIPs" rows="2" placeholder="例如 192.168.1.20，多个 IP 用逗号或换行分隔" autocomplete="off" spellcheck="false"></textarea>
+        <div class="f"><div class="row"><label for="eLanIPs">内网 IP 白名单 · 双向共用</label>
+          <button class="btn sm" id="lanScan">扫描设备</button></div>
+          <div id="lanDevices" role="group" aria-label="局域网设备"></div>
+          <div id="lanSummary" class="help" role="status"></div>
+          <textarea class="in mono" id="eLanIPs" rows="2" placeholder="勾选设备或手动输入 IP，多个地址用逗号或换行分隔" autocomplete="off" spellcheck="false"></textarea>
           <div class="help" id="lanHint"></div></div>
       </div>
-      <div class="f"><label>中转代理（可选，链式代理）</label><input class="in mono" id="eRelay" placeholder="留空 = 直连代理；填了 = 环境 → 中转 → 代理（落地），例如 socks5://用户名:密码@1.2.3.4:1080" autocomplete="off" spellcheck="false">
-        <div class="help">优先使用代理库为落地节点设置的中转。此处仅用于未预设中转的节点。</div></div>
       <div class="g2">
         <div class="f"><label>固定出口 IP</label><input class="in mono" id="eExpect" placeholder="留空 = 动态 IP，按右边的范围"></div>
         <div class="f"><label>动态 IP 允许变化的范围</label><select class="in" id="eRule"><option value="country">同一国家（推荐）</option><option value="region">同一州省</option><option value="city">同一城市</option><option value="any">不限地区</option></select></div>
@@ -1463,21 +1472,51 @@ document.addEventListener("click",e=>{if(!e.target.closest("#menu")&&!e.target.c
 document.querySelectorAll("#dtabs button").forEach(b=>b.onclick=()=>dtab(b.dataset.s));
 function dtab(s){document.querySelectorAll("#dtabs button").forEach(b=>b.classList.toggle("on",b.dataset.s===s));document.querySelectorAll(".dsec").forEach(x=>x.classList.toggle("on",x.id==="s-"+s))}
 document.querySelectorAll("#pMode button").forEach(b=>b.onclick=()=>setPMode(b.dataset.v));
+let legacyRelayId="",relayDrafts={},lanScanId=0;
+function manualRelay(){return $("eRelayField").hidden?"":$("eRelay").value.trim()}
 function syncUdp(pick=false){
   const selected=pMode==="lib"?PX.find(x=>x.id===pPicked):null;
-  const unavailable=pMode==="offline"||!!$("eRelay").value.trim()||(pMode==="lib"?(!selected||selected.type!=="socks5"||!!selected.relayId||selected.udp===false):eType!=="socks5");
+  // Preserve an older manual relay only for the proxy it was saved with.
+  $("eRelayField").hidden=!(pMode==="custom"||(legacyRelayId&&selected?.id===legacyRelayId&&!selected.relayId));
+  const unavailable=pMode==="offline"||!!manualRelay()||(pMode==="lib"?(!selected||selected.type!=="socks5"||!!selected.relayId||selected.udp===false):eType!=="socks5");
   $("eUDP").disabled=unavailable;
   if(unavailable||pick)$("eUDP").checked=!unavailable&&!!selected?.udp;
 }
 $("eRelay").addEventListener("input",()=>syncUdp());
+function lanSelection(){return new Set($("eLanIPs").value.split(/[，,、;；\s]+/).filter(Boolean))}
+$("lanScan").onclick=async()=>{
+  const id=++lanScanId,btn=$("lanScan"),summary=$("lanSummary"),list=$("lanDevices");
+  busyButton(btn,true);summary.textContent="正在查找局域网设备…";
+  try{
+    const r=await api("/api/lan/devices",{});
+    if(id!==lanScanId)return;
+    if(!r.ok){list.replaceChildren();summary.textContent=r.message;return}
+    list.innerHTML=r.devices.map(d=>`<label><input type="checkbox" class="cb" value="${esc(d.ip)}"><span class="mono">${esc(d.ip)}</span><small class="mono">${esc(d.mac||"Bonjour")}</small></label>`).join("");
+    summary.textContent=r.devices.length?"发现 "+r.devices.length+" 台设备，可能包含离线记录。请核对 IP 后勾选。":"暂未发现设备，可手动输入 IP。";
+    btn.textContent="重新扫描";paintLan();
+  }catch{if(id===lanScanId){list.replaceChildren();summary.textContent="扫描失败，可手动输入 IP。"}}
+  finally{if(id===lanScanId)busyButton(btn,false)}
+};
+$("lanDevices").onchange=e=>{
+  const ips=lanSelection(),box=e.target;
+  if(box.checked&&ips.size>=64){box.checked=false;toast("最多允许 64 个内网 IP");return}
+  if(box.checked)ips.add(box.value);else ips.delete(box.value);
+  $("eLanIPs").value=[...ips].join(", ");paintLan();
+};
 function paintLan(){
   const enabled=$("eLanOut").checked||$("eLanIn").checked;
-  const ips=$("eLanIPs").value.split(/[，,、;；\s]+/).filter(Boolean);
-  $("eLanStatus").textContent=!enabled?"关闭":pMode==="offline"?"离线暂停":new Set(ips).size+" 个 IP";
-  $("lanHint").textContent=enabled&&!ips.length?"请至少添加一个设备 IP。":"只支持私有 IPv4，最多 64 个。离线、联网检查未通过或退出管理服务时暂停。";
+  const ips=lanSelection();
+  $("lanDevices").querySelectorAll("input").forEach(box=>box.checked=ips.has(box.value));
+  $("eLanStatus").textContent=!enabled?"关闭":pMode==="offline"?"离线暂停":ips.size+" 个 IP";
+  $("lanHint").textContent=enabled&&!ips.size?"请至少添加一个设备 IP。":"只支持私有 IPv4，最多 64 个。离线、联网检查未通过或退出管理服务时暂停。";
 }
 for(const id of ["eLanOut","eLanIn","eLanIPs"])$(id).oninput=paintLan;
-function setPMode(v){pMode=v;paintLan();
+function setPMode(v){
+  if(pMode!==v){
+    relayDrafts[pMode]=$("eRelay").value;
+    $("eRelay").value=relayDrafts[v]||"";
+  }
+  pMode=v;paintLan();
   const off=v==="offline";$("offlineHint").hidden=!off;$("bTest").parentElement.style.display=off?"none":"";
   syncUdp(true);$("eRelay").disabled=off;document.querySelectorAll("#pMode button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));$("pLib").style.display=v==="lib"?"":"none";$("pCustom").style.display=v==="custom"?"":"none";$("testRes").innerHTML=""}
 document.querySelectorAll("#eType button").forEach(b=>b.onclick=()=>setEType(b.dataset.v));
@@ -1508,6 +1547,8 @@ async function openEditor(env){
   $("dTitle").textContent=env?"编辑环境 · "+env.name:"新建环境";$("bSave").textContent=env?"保存":"创建";
   $("eName").value=env?env.name:"";$("eName").disabled=!!env;$("eGroup").value=env?env.group:(grp||"");$("eNote").value=env?env.note:"";
 
+  relayDrafts={};$("eRelay").value="";
+  legacyRelayId=env?.relay&&!env.relayId?env.proxyId||"":"";
   pPicked=env?env.proxyId:"";setPMode(env&&env.offline?"offline":env?(env.proxyId?"lib":"custom"):(PX.length?"lib":"custom"));
   setEType(env?env.proxy.type:"socks5");$("eHost").value=env&&!env.proxyId?env.proxy.host:"";$("ePort").value=env&&!env.proxyId?env.proxy.port:"";
   $("eUser").value=env&&!env.proxyId?env.proxy.user:"";$("ePass").value="";$("ePass").placeholder=env&&env.proxy.hasPass?"•••••• 不改就留空":"";
@@ -1528,6 +1569,8 @@ async function openEditor(env){
       available.textContent="环境当前使用 "+(state.current==="chrome"?"Google Chrome":"Firefox")+"，切换时会关闭原浏览器。";
     }else if(state.chrome!==true)available.textContent="尚未检测到环境镜像，无法确认 Chrome 是否已安装。";
   }).catch(()=>{});
+  lanScanId++;$("lanDevices").replaceChildren();$("lanSummary").textContent="";
+  busyButton($("lanScan"),false);$("lanScan").textContent="扫描设备";
   $("eLanIn").checked=!!env?.lan?.inbound;$("eLanOut").checked=!!env?.lan?.outbound;
   $("eLanIPs").value=(env?.lan?.ips||[]).join("\n");paintLan();
   $("eGPS").checked=!!env?.virtualGPS;
@@ -1547,13 +1590,13 @@ function renderTest(r){
 async function testDrawerProxy(){
   const p=drawerProxy();if(pMode==="lib"&&!pPicked){toast("先选一个代理");return}
   const b=$("bTest");busyButton(b,true);
-  try{renderTest(await api("/api/proxies/test",Object.assign({env:editing||"",relay:$("eRelay").value.trim()},p)))}catch(e){}
+  try{renderTest(await api("/api/proxies/test",Object.assign({env:editing||"",relay:manualRelay()},p)))}catch(e){}
   busyButton(b,false);
 }
 async function pickFolder(id){const r=await api("/api/pick-folder",{start:$(id).value});if(r.ok)$(id).value=r.path;else if(r.message)toast(r.message)}
 async function saveEnv(){
   const body=Object.assign({name:$("eName").value.trim(),group:$("eGroup").value.trim(),note:$("eNote").value.trim(),dir:$("eDir").value.trim(),root:$("eRoot").value.trim(),
-    tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:$("eRelay").value.trim(),udp:$("eUDP").checked,screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
+    tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:manualRelay(),udp:$("eUDP").checked,screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
     lan:{inbound:$("eLanIn").checked,outbound:$("eLanOut").checked,ips:$("eLanIPs").value},
     virtualGPS:$("eGPS").checked,autostartBrowser:$("eAuto").checked,forwardLocalhost:$("eFwd").checked,keepAwake:$("eAwake").checked,startNow:$("eStart").checked,kind:eKind},drawerProxy());
   if(!editing&&!body.name){dtab("base");toast("请填环境名称");return}
