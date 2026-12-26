@@ -78,7 +78,7 @@ class RuntimeSetupTests(unittest.TestCase):
              patch.object(manager, "running_names", return_value=(set(), "")), \
              patch.object(manager, "_setup_command", return_value=0) as run:
             manager._run_job(self.job)
-            self.assertEqual(run.call_args.args[1], ["bash", manager.CLI, "vm", "start"])
+            self.assertEqual(run.call_args.args[1][-3:], [manager.CLI, "vm", "start"])
         self.assertEqual(self.job["state"], "failed")
         self.assertTrue(manager.runtime_intro()["first"])
 

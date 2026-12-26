@@ -19,6 +19,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -281,7 +282,7 @@ def vm_ensure_image(job):
     """Verify the actual VM tag before downloading and after every import."""
     if not vm_up():
         _emit(job, "▸ 启动 easyCC 虚拟机")
-        if _setup_command(job, ["bash", CLI, "vm", "start"], 180, env=cli_env()):
+        if _setup_command(job, _vm_start_args(), 180, env=cli_env()):
             return False
     _emit(job, "正在检查虚拟机中的 easycc:latest…")
     status = _vm_image_status(30)
@@ -311,7 +312,49 @@ def _verify_vm_import(job):
 
 
 def vm_up():
-    return os.path.exists(os.path.join(VM_DIR, "docker.sock")) and os.path.exists(os.path.join(VM_DIR, "vm.pid"))
+    # The two files survive a native crash. Never treat stale sockets as a live VM.
+    try:
+        if not stat.S_ISSOCK(os.stat(os.path.join(VM_DIR, "docker.sock")).st_mode):
+            return False
+        with open(os.path.join(VM_DIR, "vm.pid"), encoding="ascii") as f:
+            pid = int(f.read(32).strip())
+        if pid <= 1:
+            return False
+        os.kill(pid, 0)
+        return True
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
+def _vm_start_args():
+    # Apply the soft limit only to the VM launcher and its children. Do not
+    # change launchd, lower an existing limit or raise a user's hard limit.
+    return ["/bin/bash", "-c", """
+soft=$(ulimit -Sn)
+hard=$(ulimit -Hn)
+target=8192
+if [[ "$hard" != unlimited && "$hard" -lt "$target" ]]; then target=$hard; fi
+if [[ "$soft" != unlimited && "$soft" -lt "$target" ]]; then
+    ulimit -Sn "$target" || echo '无法提高虚拟机的文件描述符上限'
+fi
+echo "虚拟机文件描述符上限 $(ulimit -Sn)"
+exec /bin/bash "$@"
+""", "easycc-vm-start", CLI, "vm", "start"]
+
+
+def _vm_stopped_reason():
+    if vm_up():
+        return ""
+    if os.path.isfile(os.path.join(VM_DIR, "vm.pid")):
+        try:
+            with open(os.path.join(VM_DIR, "vm.log"), "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
+                if b"Too many open files" in f.read():
+                    return "上次虚拟机达到文件描述符上限后退出。启动环境时会重新启动虚拟机。"
+        except OSError:
+            pass
+        return "上次虚拟机未正常退出。启动环境时会自动恢复运行时。"
+    return "虚拟机已停止，启动环境时会自动启动。"
 
 
 def _mac_forwarder_python():
@@ -491,6 +534,16 @@ def _setup_command(job, args, timeout, env=None):
         return code
 
 
+def _wsl_log_tail(job):
+    try:
+        with open("/var/log/dockerd.log", "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
+            for line in f.read().decode(errors="replace").splitlines()[-8:]:
+                _emit(job, line)
+    except OSError:
+        pass
+
+
 def _setup_runtime(job):
     def phase(step, text):
         job["step"] = step
@@ -515,7 +568,7 @@ def _setup_runtime(job):
         if _setup_command(job, ["/sbin/easycc-wsl-boot"], 20):
             return fail("内置 Docker 启动脚本执行失败，请重新打开 easyCC。")
     elif action == "vm":
-        if _setup_command(job, ["bash", CLI, "vm", "start"], 180):
+        if _setup_command(job, _vm_start_args(), 180):
             return fail("虚拟机未启动。请查看下方日志，检查磁盘空间和虚拟化支持。")
     elif action in ("install", "docker"):
         args = _linux_install() if action == "install" else ["/usr/bin/systemctl", "start", "docker"]
@@ -541,13 +594,7 @@ def _setup_runtime(job):
         time.sleep(1)
     _emit(job, error)
     if IS_WSL:
-        try:
-            with open("/var/log/dockerd.log", "rb") as f:
-                f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
-                for line in f.read().decode(errors="replace").splitlines()[-8:]:
-                    _emit(job, line)
-        except OSError:
-            pass
+        _wsl_log_tail(job)
         return fail("内置 Docker 未能连接。请退出 easyCC，在 PowerShell 执行 wsl --update，再重新打开。")
     return fail("未能连接运行时。请查看日志或切换运行时后重试。")
 
@@ -1440,7 +1487,9 @@ def forwarded_ports(name, running):
 def list_envs():
     names, err = running_names()
     envs = [env_info(n, ("easycc-" + n) in names) for n in env_names()]
-    return {"envs": envs, "usage": usage_info(envs), "runtime": "演示模式" if FAKE else runtime(), "runtimeError": err,
+    rt = "演示模式" if FAKE else runtime()
+    return {"envs": envs, "usage": usage_info(envs), "runtime": rt, "runtimeError": err,
+            "vmStopped": _vm_stopped_reason() if rt == "vm" else "",
             "groups": sorted({read_json(os.path.join(inst_dir(n), "profile.json"), {}).get("group", "") for n in env_names()} - {""})}
 
 
@@ -2016,7 +2065,11 @@ def _sleep_tick(rt, envs, stats):
 
 def _vm_sleep_tick():
     """虚拟机运行时：没有运行中的环境 10 分钟 → 关虚拟机"""
-    if not sleep_minutes() or runtime() != "vm" or not vm_up() or running_names()[0] or _jobs_busy():
+    if not sleep_minutes() or runtime() != "vm" or not vm_up() or _jobs_busy():
+        _vm_idle_since[0] = 0
+        return
+    names, error = running_names()
+    if names or error:
         _vm_idle_since[0] = 0
         return
     if not _vm_idle_since[0]:
@@ -2434,6 +2487,11 @@ def start_job(kind, name="", arg=""):
     with _jobs_lock:
         if updates.RELOADING:
             raise RuntimeError("正在切换版本")
+        if kind in ("start", "restart"):
+            for other in _jobs.values():
+                if (other["kind"] in ("start", "restart") and other.get("env") == name
+                        and other["state"] in ("queued", "running") and not other.get("cancelRequested")):
+                    return other["id"]
         if kind in ("runtime-setup", "build", "image-pull"):
             for other in _jobs.values():
                 if other["kind"] == kind and other["state"] in ("queued", "running"):
@@ -2472,7 +2530,7 @@ def _can_cancel(job):
         return False
     if job["state"] == "queued":
         return job["kind"] in ("build", "start", "restart", "image-pull")
-    return job["state"] == "running" and job.get("downloading", False)
+    return job["state"] == "running" and bool(job.get("downloading") or job.get("waitingDocker"))
 
 
 def cancel_job(jid):
@@ -2485,7 +2543,7 @@ def cancel_job(jid):
             _emit(job, "已取消排队，未执行任务")
         else:
             job["cancelRequested"] = True
-            _emit(job, "正在取消下载，已下载的部分会保留")
+            _emit(job, "正在取消等待 Docker" if job.get("waitingDocker") else "正在取消下载，已下载的部分会保留")
     return {"ok": True}
 
 
@@ -2701,14 +2759,56 @@ def _download_for_import(job):
                 raise _DownloadCancelled()
 
 
+def _wsl_ready(job, cmd):
+    def probe(timeout):
+        try:
+            return subprocess.run([cmd, "info"], capture_output=True, timeout=timeout).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    if probe(5):
+        return
+    _emit(job, "内置 Docker 尚未连接，正在启动 WSL 内置服务…")
+    if _setup_command(job, ["/sbin/easycc-wsl-boot"], 20):
+        raise RuntimeError("内置 Docker 启动脚本执行失败，请查看任务日志")
+    deadline = time.monotonic() + 60
+    progress = 60
+    with _jobs_lock:
+        job["waitingDocker"] = True
+    try:
+        while time.monotonic() < deadline:
+            if job.get("cancelRequested"):
+                raise _DownloadCancelled()
+            if probe(min(4, max(.1, deadline - time.monotonic()))):
+                _emit(job, "内置 Docker 已就绪，继续启动")
+                return
+            remaining = max(0, int(deadline - time.monotonic()))
+            if remaining <= 0:
+                break
+            if remaining <= progress:
+                _emit(job, "等待内置 Docker 就绪，剩余 %d 秒" % remaining)
+                progress = remaining - 5
+            time.sleep(1)
+        _wsl_log_tail(job)
+        raise RuntimeError("内置 Docker 启动超时，未重新下载或重建镜像。请查看任务日志")
+    finally:
+        _state_cache["t"] = 0
+        with _jobs_lock:
+            job["waitingDocker"] = False
+            if job.get("cancelRequested"):
+                raise _DownloadCancelled("已取消启动，不再等待内置 Docker")
+
+
 def _wsl_image(job):
     _emit(job, "正在检查 Windows 内置 Docker 和环境镜像…")
     cmd = rt_bin()
-    if subprocess.run([cmd, "info"], capture_output=True, timeout=20).returncode:
-        raise RuntimeError("内置 Docker 未就绪，请在运行时设置中重新检测")
-    if job["kind"] != "build" and not subprocess.run(
-            [cmd, "image", "inspect", "easycc:latest"], capture_output=True, timeout=15).returncode:
-        return
+    _wsl_ready(job, cmd)
+    if job["kind"] != "build":
+        inspect = subprocess.run([cmd, "image", "inspect", "easycc:latest"], capture_output=True, timeout=15)
+        if not inspect.returncode:
+            return
+        if not any(msg in inspect.stderr.lower() for msg in (b"no such image", b"no such object")):
+            raise RuntimeError("内置 Docker 镜像状态无法确认，未重新下载。请检查运行时连接")
     path = _download_for_import(job)
     _emit(job, "底包校验通过，正在导入 Docker，解压期间请勿退出…")
     args = [cmd, "import", "--platform", "linux/amd64", "--change",
@@ -2812,9 +2912,9 @@ def _run_job(job):
         if job["kind"] in ("start", "restart") and job["code"] == 0:
             save_profile(job["env"], {"lastOpened": int(time.time())})
             refresh_exit(job["env"])
-    except _DownloadCancelled:
+    except _DownloadCancelled as exc:
         job["state"] = "cancelled"
-        _emit(job, "下载已取消，再次启动可继续下载")
+        _emit(job, str(exc) or "下载已取消，再次启动可继续下载")
     except Exception as exc:  # noqa: BLE001
         _emit(job, "出错：%s" % exc)
         if job["kind"] == "runtime-setup":
@@ -2867,7 +2967,7 @@ def _pull_image(job):
     if rt != "container":
         if rt == "vm" and not vm_up():
             _emit(job, "▸ 启动 easyCC 虚拟机")
-            r = subprocess.run(["bash", CLI, "vm", "start"], capture_output=True, text=True, env=cli_env(), timeout=180)
+            r = subprocess.run(_vm_start_args(), capture_output=True, text=True, env=cli_env(), timeout=180)
             for l in (r.stdout + r.stderr).splitlines()[-3:]:
                 _emit(job, "  " + l)
         # 我们发布的是 OCI 镜像包（索引套了一层），Docker / Podman 都统一先转成 docker load 格式
@@ -2928,7 +3028,7 @@ def jobs_payload():
         js = sorted(_jobs.values(), key=lambda j: j["createdAt"], reverse=True)[:30]
         return [{"id": j["id"], "kind": j["kind"], "env": j["env"], "title": j["title"],
                  "canCancel": _can_cancel(j), "progress": j.get("progress"),
-                 "preparingImage": bool(j.get("preparingImage")), "state": j["state"], "code": j["code"],
+                 "preparingImage": bool(j.get("preparingImage")), "waitingDocker": bool(j.get("waitingDocker")), "state": j["state"], "code": j["code"],
                  "createdAt": j["createdAt"], "endedAt": j["endedAt"], "last": j["lines"][-1] if j["lines"] else ""} for j in js]
 
 
@@ -3848,6 +3948,7 @@ def system_info():
         except (OSError, subprocess.TimeoutExpired):
             pass
     return {"wsl": IS_WSL, "setup": runtime_plan(rt, err), "runtime": "演示模式" if FAKE else rt, "runtimeSetting": settings().get("runtime", "auto"), "runtimeError": err, "image": image,
+            "vmStopped": _vm_stopped_reason() if rt == "vm" and not FAKE else "",
             "arch": settings().get("arch", "amd64"), "host": platform.platform(), "machine": platform.machine(), "dataDir": BASE,
             "available": [r for r in ("container", "docker", "podman") if shutil.which(r) or FAKE] + (["vm"] if app_vm() else []), "fake": FAKE,
             "port": settings().get("port"), "imageURL": settings().get("imageURL", ""), "imageSHA256": settings().get("imageSHA256", ""),

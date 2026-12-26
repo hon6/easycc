@@ -1240,13 +1240,13 @@ $("rtCopy").onclick=async()=>{
 async function loadEnvs(){
   const r=await api("/api/envs");ENVS=r.envs;GROUPS=r.groups;
   $("cEnv").textContent=ENVS.length;
-  rtError=!!r.runtimeError;
+  rtError=!!r.runtimeError;SYS.vmStopped=r.vmStopped||"";
   // 用户在终端完成安装后，只有引导仍打开时才自动做只读验证。
   if(!rtError&&r.runtime&&SYS.runtimeError&&rtPlan?.action==="check"&&rtPlan.command
       &&!rtPending&&!rtJob&&$("mRuntime").classList.contains("on"))$("rtNext").click();
   const preparing=rtJob?.state==="running"||rtJob?.state==="queued";
   $("rtName").textContent=r.runtime||"未找到";
-  $("rtState").innerHTML=preparing?'<span class="spin"></span> 准备中':rtError?'<span class="c-warn">需要设置</span>':'<span class="c-ok">● 正常</span>';
+  $("rtState").innerHTML=preparing?'<span class="spin"></span> 准备中':SYS.vmStopped?'<span class="c-mute">已停止</span>':rtError?'<span class="c-warn">未连接</span>':'<span class="c-ok">● 正常</span>';
   const run=ENVS.filter(e=>e.status==="running").length;$("envSub").textContent=ENVS.length?`共 ${ENVS.length} 个，运行中 ${run} 个`:"";
   $("groupList").innerHTML=GROUPS.map(g=>`<option value="${esc(g)}">`).join("");
   $("groups").innerHTML=GROUPS.length?[`<button class="chip${grp?"":" on"}" data-g="">全部</button>`].concat(GROUPS.map(g=>`<button class="chip${grp===g?" on":""}" data-g="${esc(g)}">${esc(g)}</button>`)).join(""):"";
@@ -1260,13 +1260,15 @@ function imageJob(){
 function paintEnvBanner(){
   const preparing=rtJob?.state==="running"||rtJob?.state==="queued";
   const banner=[],job=imageJob();
-  if(preparing||rtError||rtIntro.first){
-    const message=preparing?"正在准备运行时":rtError?(SYS.runtime?"运行时暂未连接":"需要安装运行时"):"首次使用，请先检查运行时";
+  if(preparing||(rtError&&!job)||rtIntro.first){
+    const message=preparing?"正在准备运行时":rtError?(SYS.wsl&&SYS.runtime==="docker"?"内置 Docker 未连接，启动环境时会自动尝试恢复。":SYS.runtime?"运行时暂未连接":"需要安装运行时"):"首次使用，请先检查运行时";
     banner.push(`<div class="banner">${message}<span class="spacer"></span><button class="btn sm pri" onclick="showRuntime()">${preparing?"查看进度":"运行时引导"}</button></div>`);
   }
   else if(job){
     const progress=job.progress==null?"":" · "+job.progress+"%";
-    banner.push(`<div class="banner">正在准备环境镜像${progress}<span class="spacer"></span><button class="btn sm" id="viewImageJob">查看进度</button></div>`);
+    banner.push(`<div class="banner">${job.waitingDocker?"正在启动内置 Docker":"正在准备环境镜像"}${progress}<span class="spacer"></span><button class="btn sm" id="viewImageJob">查看进度</button></div>`);
+  }else if(SYS.vmStopped&&ENVS.length){
+    banner.push(`<div class="banner">${esc(SYS.vmStopped)}<span class="spacer"></span><button class="btn sm" onclick="showRuntime()">运行时引导</button></div>`);
   }else if(SYS.runtime==="vm"&&SYS.image===null){
     banner.push('<div class="banner">镜像状态待确认，启动环境时会自动检查。<span class="spacer"></span><button class="btn sm" onclick="buildImage()">检查并准备</button></div>');
   }else if(SYS.image===false){
