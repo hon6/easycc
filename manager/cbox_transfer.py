@@ -48,6 +48,7 @@ def export_env(info, conf, home, out_path, with_login=True, with_password=True, 
         "proxy": proxy, "proxyHasPassword": with_password and info["proxy"]["hasPass"],
         "path": info["path"], "root": info["root"], "project": info["project"],
         "settings": {"expectIP": info["expectIP"], "tzOverride": info["tzOverride"], "acceptLanguage": info["acceptLanguage"],
+                     "hardwarePreset": info.get("hardwarePreset", "custom"),
                      "screen": info["screen"], "cpus": info["cpus"], "memory": info["memory"], "autostartBrowser": info["autostartBrowser"]},
         "exit": info.get("exit") or {}, "withLogin": with_login,
     }

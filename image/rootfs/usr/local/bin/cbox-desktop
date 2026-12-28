@@ -22,6 +22,15 @@ EOF
 }
 launcher web 浏览器 firefox /usr/local/bin/cbox-browser Browser
 launcher files 文件夹 /usr/share/icons/Humanity/places/48/folder.svg pcmanfm Files
+launcher projects 项目盘 drive-harddisk "pcmanfm /projects" "Project Drive"
+# 独立初始化，兼容已有桌面。保留用户同名文件，删除后不再生成。
+if [ ! -e "$HOME/.config/project-drive-initialized" ]; then
+  target="$HOME/Desktop/projects.desktop"
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    install -m755 home-projects.desktop "$target"
+  fi
+  touch "$HOME/.config/project-drive-initialized"
+fi
 launcher text 文本编辑器 /usr/share/icons/Humanity/apps/48/accessories-text-editor.svg mousepad "Text Editor"
 launcher calc 计算器 /usr/share/icons/Humanity/apps/48/accessories-calculator.svg galculator Calculator
 launcher terminal 终端 utilities-terminal "xterm -fa 'Noto Sans Mono CJK SC' -fs 12 -e bash -l" Terminal

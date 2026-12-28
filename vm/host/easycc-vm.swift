@@ -96,7 +96,10 @@ do {
 cfg.networkDevices = []
 let share = VZVirtioFileSystemDeviceConfiguration(tag: "users")
 share.share = VZMultipleDirectoryShare(directories: [:])
-var shares: [VZDirectorySharingDeviceConfiguration] = [share]
+// Use a second superblock in the guest while sharing the original Mac files.
+let projects = VZVirtioFileSystemDeviceConfiguration(tag: "projects")
+projects.share = VZMultipleDirectoryShare(directories: [:])
+var shares: [VZDirectorySharingDeviceConfiguration] = [share, projects]
 // macOS 13+ 的 Apple 芯片：Rosetta 共享给虚拟机，amd64 的环境镜像（含 Kiteline）也能跑
 #if arch(arm64)
 if #available(macOS 13.0, *) {
@@ -223,10 +226,23 @@ func syncShares() {
             sockets[dir + "/" + id + "-" + service] = "SOCK " + id + " " + service + "\n"
         }
     }
-    if next != mounts, let device = vm.directorySharingDevices.first as? VZVirtioFileSystemDevice {
-        device.share = VZMultipleDirectoryShare(directories: next.mapValues {
-            VZSharedDirectory(url: URL(fileURLWithPath: $0), readOnly: false)
-        })
+    if next != mounts {
+        let devices = vm.directorySharingDevices.compactMap { $0 as? VZVirtioFileSystemDevice }
+        guard let users = devices.first(where: { $0.tag == "users" }),
+              let projectsDevice = devices.first(where: { $0.tag == "projects" }) else {
+            log("缺少用户盘或项目盘共享设备")
+            return
+        }
+        // Leave unrelated shares alone when switching a project's root.
+        for (device, isProject) in [(users, false), (projectsDevice, true)] {
+            let dirs = next.filter { $0.key.hasSuffix("-projects") == isProject }
+            let previous = mounts.filter { $0.key.hasSuffix("-projects") == isProject }
+            if dirs != previous {
+                device.share = VZMultipleDirectoryShare(directories: dirs.mapValues {
+                    VZSharedDirectory(url: URL(fileURLWithPath: $0), readOnly: false)
+                })
+            }
+        }
         mounts = next
     }
     for (path, fd) in listeners where sockets[path] == nil {

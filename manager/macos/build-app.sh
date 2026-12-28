@@ -47,7 +47,7 @@ if [ -f "$VM_SRC/rootfs.img.gz" ] && [ -f "$DOCKER_TGZ" ]; then
   echo "==> easyCC 虚拟机（macOS）"
   mkdir -p "$R/vm" "$R/bin"
   cp "$VM_SRC/kernel" "$VM_SRC/initramfs.gz" "$VM_SRC/rootfs.img.gz" "$VM_SRC/VERSION" "$R/vm/"
-  grep -q '^isolated=1 ' "$R/vm/VERSION" || { echo "需要隔离版虚拟机系统"; exit 1; }
+  grep -q '^isolated=1 projects=1 ' "$R/vm/VERSION" || { echo "需要支持独立项目盘的虚拟机系统"; exit 1; }
   swiftc -O -target "$APP_ARCH-apple-macos12.0" -o "$R/vm/easycc-vm" "$HERE/vm/host/easycc-vm.swift" -framework Virtualization
   cp "$HERE/dist/bin/darwin-$VMARCH" "$R/bin/easycc-gateway"
   codesign -f -s - "$R/bin/easycc-gateway"

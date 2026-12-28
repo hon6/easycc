@@ -3,7 +3,7 @@
 #   easycc-env          文字版
 #   easycc-env --json   JSON
 #   easycc-env --hook session|prompt   给 Claude Code 的钩子用（/etc/claude-code/managed-settings.json）：
-#       session：每个会话开始时把现状加进上下文；prompt：外网关着时每次提问前提醒一句（放行时什么都不输出）
+#       session：只提示用途和权限；prompt：外网关着时每次提问前提醒一句（放行时什么都不输出）
 RUN=/run/cbox
 A="$RUN/agent-env.env"
 HOOK=""; [ "${1:-}" = --hook ] && HOOK="${2:-session}"
@@ -16,6 +16,19 @@ if [ "$HOOK" = prompt ]; then
   exit 0
 fi
 get() { sed -n "s/^$1=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}$/\1/p" "$A" 2>/dev/null | tail -1; }
+
+# 自动提示只提供执行边界，详细资源和电脑路径由用户按需查询。
+if [ "$HOOK" = session ]; then
+  echo "这是一台配置很低的 Linux 主机，仅用于运行 Claude Code。不要在这里搭建开发环境。"
+  echo "/workspace 与用户电脑共享同一份项目文件。安装依赖、构建、完整测试和启动服务请在用户电脑上执行。"
+  if [ "$(get HOST_SSH)" = 1 ]; then
+    echo "已允许 SSH。执行前用 easycc-env 核对项目路径和连接状态。"
+  else
+    echo "未授权 SSH 控制用户电脑。"
+  fi
+  echo "当前用户没有 sudo 权限，请勿修改网卡或防火墙。"
+  exec "$0" --hook prompt
+fi
 
 # 资源：容器内存上限（cgroup）和系统内存取小的那个
 mem_total_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
@@ -54,8 +67,7 @@ fi
 country="$(sed -n 's/^COUNTRY=//p' "$RUN/status.env" 2>/dev/null)"
 
 ssh_ok=""
-if [ "$ssh_on" = 1 ] && [ -n "$HOOK" ]; then ssh_ok="已授权（用 ssh host 前可以先 ssh host true 试一下）"
-elif [ "$ssh_on" = 1 ]; then
+if [ "$ssh_on" = 1 ]; then
   if timeout 6 ssh -o BatchMode=yes -o ConnectTimeout=4 host true 2>/dev/null; then ssh_ok="已授权，能连上"
   else ssh_ok="已授权，但现在连不上（电脑上的「远程登录」可能没开）"; fi
 fi
@@ -71,7 +83,7 @@ if [ "${1:-}" = --json ]; then
 fi
 
 echo "easyCC 环境现状（$(date '+%F %T %Z')）"
-echo "- 这是什么：easyCC 给 AI agent 的轻量 Linux 容器（实例 ${instance:-?}），不是用户的电脑"
+echo "- 用途：低配 Linux 主机，仅运行助手，不在这里搭建开发环境"
 echo "- 资源：CPU ${cpus} 核；内存 $(gb "$mem_total_kb") GB（现在可用 $(gb "$mem_avail_kb") GB）；主目录剩余 ${disk:-?}"
 echo "  → 不要在这里装依赖、构建、跑完整测试或开发服务器，放到电脑上做（ssh host）"
 echo "- 当前项目：/workspace → ${proj:-?}"

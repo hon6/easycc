@@ -19,6 +19,11 @@ fi
 
 mkdir -p "$RUN"; chmod 755 "$RUN"
 echo starting > "$RUN/state"
+if [ "${EASYCC_CHECK_PROJECT_DRIVE:-0}" = 1 ]; then
+  proj_dev="$(stat -c %d /projects)" && home_dev="$(stat -c %d /home/dev)" &&
+    [ "$proj_dev" != "$home_dev" ] || DIE "项目盘与用户目录未独立挂载"
+  unset EASYCC_CHECK_PROJECT_DRIVE
+fi
 # 给 agent 看的启动参数（不含密码）：实例名、项目根目录在电脑上的路径
 printf "INSTANCE='%s'\nHOST_ROOT='%s'\n" "${INSTANCE:-}" "${HOST_ROOT:-}" > "$RUN/init.env"; chmod 644 "$RUN/init.env"
 # 配置来源：挂载的 /etc/cbox/config.env（easycc 用），或直接用环境变量（docker run -e / compose）

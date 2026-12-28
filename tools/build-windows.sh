@@ -25,7 +25,7 @@ APKS="$(curl -fsSL "$MIRROR/v$ALPINE/main/$(uname -m)/" | grep -o 'apk-tools-sta
 curl -fsSL -o apks.apk "$MIRROR/v$ALPINE/main/$(uname -m)/$APKS"; tar -xzf apks.apk sbin/apk.static 2>/dev/null
 mkdir root; tar -xzf mini.tgz -C root 2>/dev/null || true
 ./sbin/apk.static --arch x86_64 --root root --keys-dir etc/apk/keys -X "$MIRROR/v$ALPINE/main" -X "$MIRROR/v$ALPINE/community" \
-  --no-scripts --no-cache --update-cache add docker containerd runc iptables ip6tables bash python3 openssl openssh-keygen coreutils procps \
+  --no-scripts --no-cache --update-cache add docker containerd runc mount iptables ip6tables bash python3 openssl openssh-keygen coreutils procps \
   iproute2 ca-certificates tzdata 2>&1 | grep -vE "^\(|errors updating directory permissions" || true
 cat > root/etc/wsl.conf <<'EOF'
 [boot]

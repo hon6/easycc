@@ -656,6 +656,7 @@ def env_info(name, running=None):
         "root": root, "project": project, "path": root.rstrip("/") + ("/" + project if project else ""),
         "pathShort": short_path(root.rstrip("/") + ("/" + project if project else "")),
         "ports": {"admin": meta.get("ADMIN_PORT", ""), "vnc": meta.get("PORT", ""), "ssh": meta.get("SSH_PORT", "")},
+        "hardwarePreset": hardware_preset(meta),
         "cpus": meta.get("CPUS", ""), "memory": meta.get("MEMORY", ""), "screen": conf.get("SCREEN", ""),
         "expectIP": conf.get("EXPECT_IP", ""), "tzOverride": conf.get("TZ_OVERRIDE", ""), "acceptLanguage": conf.get("ACCEPT_LANGUAGE", ""),
         "autostartBrowser": conf.get("AUTOSTART_BROWSER", "1") != "0",
@@ -1913,7 +1914,7 @@ def _usage_loop():
 #   内存：用量超过上限的 85% → 上限加 50%，最多到设置值的 2 倍（且不超过机器内存的 75%）；用量回落到设置值 60% 以下 5 分钟 → 回到设置值。
 # 只在设置值之上伸缩，不会比用户设的少（防止环境里的程序被 OOM 杀掉）；配额只是上限，没用到的 CPU / 内存本来就在宿主机手里。
 # 环境里 nproc 看到的核数不变（配额不改 CPU 亲和性），机器身份不受影响。Apple container 不支持运行中改，跳过。
-# 设置 elastic=false 关掉：所有环境回到设置值。
+# 固定预设跳过伸缩。elastic=false 时自定义环境回到设置值。
 _elastic = {}            # 环境名 → {"id", "hot", "idle", "memIdle"}
 _rt_caps = {}
 
@@ -1966,6 +1967,11 @@ def _elastic_tick(check_sleep=False):
             continue
         cid, cpu_now, mem_now = c
         meta = read_env(os.path.join(inst_dir(n), "meta.env"))
+        # 预设在容器创建时生效。编辑后保留旧容器的实际配额，避免在线缩容。
+        if hardware_preset(meta) != "custom":
+            _elastic[n] = dict(id=cid, cpus=cpu_now, mem=mem_now, baseCpus=cpu_now,
+                               baseMem=mem_now, hot=0, idle=0, memIdle=0)
+            continue
         base_cpu = float(meta.get("CPUS") or 0) or cpu_now or 2
         base_mem = _alloc_bytes(meta.get("MEMORY")) or mem_now or (4 << 30)
         st = _elastic.get(n)
@@ -2236,6 +2242,28 @@ def proxy_url_from(b, px, name=None):
 PERSONA_SCREENS = ["1920x1080", "1920x1080", "1536x864", "1440x900", "1366x768", "1680x1050", "1600x900", "1280x800", "2560x1440", "1600x1000"]
 
 
+HARDWARE_PRESETS = {
+    "entry": dict(label="入门电脑", cpus="2", memory="4G", screen="1366x768"),
+    "standard": dict(label="普通电脑", cpus="4", memory="8G", screen="1600x900"),
+    "office": dict(label="办公电脑", cpus="4", memory="8G", screen="1920x1080"),
+}
+
+
+def hardware_preset(meta):
+    key = meta.get("HARDWARE_PRESET")
+    return key if key in HARDWARE_PRESETS else "custom"
+
+
+def apply_hardware(b, default="custom"):
+    key = b.get("hardwarePreset", default)
+    if key == "custom":
+        return dict(b, hardwarePreset=key)
+    if not isinstance(key, str) or key not in HARDWARE_PRESETS:
+        return None
+    hw = HARDWARE_PRESETS[key]
+    return dict(b, hardwarePreset=key, cpus=hw["cpus"], memory=hw["memory"], screen=hw["screen"])
+
+
 def random_hw():
     import random
     cores = os.cpu_count() or 4
@@ -2246,6 +2274,9 @@ def random_hw():
 def persona_reset(name):
     """换一组机器身份：新的种子（MAC、主机名、machine-id、字体、渲染）+ 随机分辨率和核数，重启环境后生效"""
     d = inst_dir(name)
+    if hardware_preset(read_env(os.path.join(d, "meta.env"))) != "custom":
+        update_env(os.path.join(d, "conf", "config.env"), {"FP_SEED": secrets.token_hex(16)})
+        return {"ok": True, "message": "已更换机器身份，硬件预设保持不变，下次启动生效"}
     hw = random_hw()
     update_env(os.path.join(d, "conf", "config.env"), {"FP_SEED": secrets.token_hex(16), "SCREEN": hw["screen"]})
     update_env(os.path.join(d, "meta.env"), {"CPUS": hw["cpus"]}, 0o644)
@@ -2306,6 +2337,9 @@ test "$(cat /run/cbox/browser)" = "$1"
 
 
 def create_env(b):
+    b = apply_hardware(b)
+    if b is None:
+        return {"ok": False, "field": "hardwarePreset", "message": "硬件预设无效"}
     hw = random_hw()
     if b.get("offline") is True:
         b = dict(b, proxyId="", relay="", udp=False)
@@ -2338,6 +2372,8 @@ def create_env(b):
     p = subprocess.run(["bash"] + args, capture_output=True, text=True, env=cli_env(), timeout=30)
     if p.returncode != 0:
         return {"ok": False, "message": (p.stderr or p.stdout).strip().splitlines()[-1] if (p.stderr or p.stdout).strip() else "创建失败"}
+    if b["hardwarePreset"] != "custom":
+        update_env(os.path.join(inst_dir(name), "meta.env"), {"HARDWARE_PRESET": b["hardwarePreset"]}, 0o644)
     relay = str(b.get("relay", "")).strip()
     if relay and "://" not in relay:
         relay = "socks5://" + relay
@@ -2366,6 +2402,10 @@ def edit_env(name, b):
             lan_policy(b["lan"])
         except ValueError as exc:
             return {"ok": False, "field": "lan", "message": str(exc)}
+    meta = read_env(os.path.join(inst_dir(name), "meta.env"))
+    b = apply_hardware(b, hardware_preset(meta))
+    if b is None:
+        return {"ok": False, "field": "hardwarePreset", "message": "硬件预设无效"}
     errs, px = validate_env_body(b, False)
     if errs:
         return {"ok": False, "message": "；".join(errs)}
@@ -2411,6 +2451,9 @@ def edit_env(name, b):
     if "lan" in b:
         lan_save(name, b["lan"])
     meta_up = {k: str(b[f]) for k, f in (("CPUS", "cpus"), ("MEMORY", "memory")) if str(b.get(f, "")).strip()}
+    if b["hardwarePreset"] != hardware_preset(meta):
+        meta_up["HARDWARE_PRESET"] = b["hardwarePreset"]
+    meta_up = {k: v for k, v in meta_up.items() if meta.get(k) != v}
     if meta_up:
         update_env(os.path.join(d, "meta.env"), meta_up, 0o644)
     save_profile(name, {"group": b.get("group", "").strip(), "note": b.get("note", "").strip(), "proxyId": b.get("proxyId", ""), "relayId": b.get("relayId", ""),
@@ -2428,8 +2471,8 @@ def edit_env(name, b):
     if newdir and newdir.rstrip("/") != env_info(name, running)["path"].rstrip("/"):
         start_job("project", name, newdir)
         msgs.append("正在切换项目目录")
-    if running and meta_up:
-        msgs.append("CPU / 内存重启环境后生效")
+    if running and (meta_up or new_conf.get("SCREEN", old.get("SCREEN")) != old.get("SCREEN")):
+        msgs.append("硬件配置重启环境后生效")
     if running and changed_browser and not (net_changed or gps_changed):
         engine = new_conf["BROWSER"]
         if runtime() == "vm" and engine == "chrome" and rt_exec(name, ["test", "-x", "/usr/bin/google-chrome"], 8)[0]:
@@ -2456,7 +2499,7 @@ def clone_env(name, b):
     new = str(b.get("name", "")).strip()
     body = {"name": new, "offline": src["offline"], "kind": src["kind"], "dir": src["path"] if src["kind"] == "dev" else "", "root": src["root"], "proxy": parse_proxy(conf.get("PROXY_URL", "")),
             "udp": src["udp"], "relay": conf.get("RELAY_URL", ""), "proxyId": src["proxyId"], "expectIP": src["expectIP"], "tzOverride": src["tzOverride"], "acceptLanguage": src["acceptLanguage"],
-            "cpus": src["cpus"], "memory": src["memory"], "screen": src["screen"], "group": src["group"], "note": src["note"],
+            "hardwarePreset": src["hardwarePreset"], "cpus": src["cpus"], "memory": src["memory"], "screen": src["screen"], "group": src["group"], "note": src["note"],
             "virtualGPS": src["virtualGPS"], "autostartBrowser": src["autostartBrowser"], "browser": src["browser"]}
     return create_env(body)
 
@@ -3797,6 +3840,7 @@ def import_commit(b):
     kind = m.get("kind", "dev")
     body = {"offline": m.get("proxy") == "offline", "name": str(b.get("name", "")).strip(), "kind": kind, "dir": str(b.get("dir", "")).strip(), "proxy": px,
             "group": m.get("group", ""), "note": m.get("note", ""), "expectIP": st.get("expectIP", ""), "tzOverride": st.get("tzOverride", ""),
+            "hardwarePreset": st.get("hardwarePreset", "custom"),
             "acceptLanguage": st.get("acceptLanguage", ""), "screen": st.get("screen", ""), "cpus": st.get("cpus", ""), "memory": st.get("memory", ""),
             "autostartBrowser": st.get("autostartBrowser", True)}
     if kind == "dev" and body["dir"]:
@@ -3952,6 +3996,7 @@ def system_info():
             "arch": settings().get("arch", "amd64"), "host": platform.platform(), "machine": platform.machine(), "dataDir": BASE,
             "available": [r for r in ("container", "docker", "podman") if shutil.which(r) or FAKE] + (["vm"] if app_vm() else []), "fake": FAKE,
             "port": settings().get("port"), "imageURL": settings().get("imageURL", ""), "imageSHA256": settings().get("imageSHA256", ""),
+            "hardwarePresets": HARDWARE_PRESETS,
             "elastic": settings().get("elastic", True) is not False, "autoSleep": sleep_minutes(),
             "checkHotfix": settings().get("checkHotfix") is True,
             "telemetry": settings().get("telemetry", True) is not False}

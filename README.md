@@ -2,7 +2,7 @@
 
 给 AI 编程 Agent 用的独立环境。在你的电脑上开出互相隔离的小环境，每个环境有自己的网络出口、浏览器、时区和语言；Claude Code、Codex、Gemini CLI 等装进去就能用，代码仍然留在你自己的硬盘上。
 
-**[官网与各平台下载](https://easycc.betac.cn/#download)** · [Windows x64 直连下载（0.10.6 预览版）](https://easycc.betac.cn/releases/easycc-windows-x64-0.10.6.zip) · [GitHub 0.10.6 预览版](https://github.com/hon6/easycc/releases/tag/v0.10.6)
+**[官网与各平台下载](https://easycc.betac.cn/#download)** · [Windows x64 直连下载（0.10.7 预览版）](https://easycc.betac.cn/releases/easycc-windows-x64-0.10.7.zip) · [GitHub 0.10.7 预览版](https://github.com/hon6/easycc/releases/tag/v0.10.7)
 
 ![easyCC 客户端的环境列表](site/img/envs.webp)
 
@@ -102,6 +102,43 @@ docker compose logs     # 里面有管理后台令牌、VNC 密码
 
 容器挂载的是**项目根目录**（`/projects`），`/workspace` 指向当前项目。根目录下的项目可以在管理后台或用 `easycc project` 随时切换，不用重启。容器能看到根目录下的所有文件，所以根目录不要设成主目录：不写 `--root` 时，如果项目的上一级是主目录，就只挂项目本身。
 
+### Mac 独立项目盘
+
+Mac 内置虚拟机把项目文件夹和用户目录接到两个 VirtioFS 设备。电脑和环境实时读写同一份文件，不复制项目、不格式化磁盘。各环境的项目根目录共用项目设备，每个工作环境只绑定自己的子目录。两盘可以在同一个 Mac 卷上，剩余空间可能相同。这里提供两个文件系统，`lsblk` 不会新增块设备分区。Windows 和 Linux 的实现见[其他平台项目盘](#windows-和-linux-项目盘)。家用桌面新增「项目盘」图标，打开 `/projects`，首次升级会补上，用户删除后不会重复添加。
+
+| Mac 共享清单字段 | VirtioFS 标签 | 虚拟机目录 | 工作环境 |
+| --- | --- | --- | --- |
+| `projects` | `projects` | `/mnt/easycc-projects/<id>-projects` | `/projects` |
+| `home` | `users` | `/mnt/easycc/<id>-home` | `/home/dev` |
+| `conf` | `users` | `/mnt/easycc/<id>-conf` | `/etc/cbox` |
+
+[共享清单](manager/cbox_nic.py) 的三个目录字段仍是宿主机绝对路径字符串，`id` 为 16 位小写十六进制字符串。[Mac 虚拟机](vm/host/easycc-vm.swift) 按设备标签动态分配目录。[启动脚本](vm/guest/easycc-vm-init) 在启动 Docker 前核对挂载结果和设备号，失败会关机。[命令行](easycc) 在 Mac 内置虚拟机上用 `--mount` 绑定这三个目录，源目录缺失时启动失败，避免自动创建空目录。原路径 `/mnt/easycc/<id>-projects` 已停用。
+
+升级时先用 `tools/build-vm-image.sh arm64` 和 `tools/build-vm-image.sh amd64` 生成带 `isolated=1 projects=1` 标记的系统镜像，再按架构用 `manager/macos/build-app.sh` 打完整包。旧版热更新无法单独升级这项功能。保存工作后停止旧虚拟机（`easycc vm stop` 会停止其中所有环境），安装新版再启动。系统盘按版本替换，数据盘和原目录保留。
+
+在工作环境内用 `df -T /projects /home/dev` 查看两行来源，用 `stat -c '%d %n' /projects /home/dev` 确认设备号不同。分别从电脑和环境编辑同一个临时文件，核对两端即时可见。切换项目后确认 `readlink -f /workspace` 指向新项目。
+
+### Windows 和 Linux 项目盘
+
+安装版和命令行在启动、重启以及跨根目录切换项目时，由 [easycc](easycc) 调用 [project_drive.py](manager/project_drive.py)。项目和用户目录已在不同设备时直接复用。两端仍读写原文件，无需复制或迁移数据。仅支持本机运行时，单独使用 Docker Compose 不走此流程。
+
+| 同一设备时 | 处理方式 | 依赖和边界 |
+| --- | --- | --- |
+| Windows 内置 WSL2 | 由管理发行版将盘符重新挂到私有临时目录，启用 DrvFS 的 `metadata`，核对选中子目录的路径和 inode，只把该子目录绑定到 `/projects` | 沿用启动器的 WSL root 权限。支持 `/mnt/<盘符>/<目录>`，例如 `/mnt/d/work/demo`。其他路径或不支持再次挂载的发行版按下表处理 |
+| Linux Docker / Podman | 用 [bindfs](https://bindfs.org/docs/bindfs.1.html) 建立项目目录的 FUSE 文件系统视图 | 同盘时需要宿主机提供 `bindfs`、`/dev/fuse`、`fusermount3` 或 `fusermount`，且允许容器运行时访问挂载。普通用户可能受 `/etc/fuse.conf` 的 `user_allow_other` 限制。程序不修改系统权限 |
+
+可在启动进程环境或数据目录下的 `settings.env` 设置 `EASYCC_PROJECT_DRIVE`（字符串，文件内设置优先）。下次启动时生效，Linux 重建镜像保留该项。默认无需设置。
+
+| 值 | 独立挂载无法建立时 |
+| --- | --- |
+| `auto`（省略或空值） | 在任务日志写明原因，直接挂载原项目根目录。此时两个目录可能仍在同一文件系统上 |
+| `required` | 报错停止，不启动同盘环境 |
+| `direct` | 跳过独立挂载，直接使用原目录 |
+
+例如在没有文件覆盖配置时执行 `EASYCC_PROJECT_DRIVE=required ./easycc start demo`。其他值报错。原目录缺失、容器启动失败均不自动重试。独立挂载生效时，管理端传入内部开关 `EASYCC_CHECK_PROJECT_DRIVE=1`，[容器入口](image/rootfs/usr/local/sbin/cbox-init) 检查 `/projects` 与 `/home/dev` 的设备号，若相同则停止启动。容器创建后解除管理端的临时挂载，容器保留绑定直至停止。日志会提示清理失败的路径。临时目录不在实例数据内，不参与递归删除。
+
+检查任务日志中的「项目盘」，再用 `df -T /projects /home/dev`、`stat -c '%d %n' /projects /home/dev` 和双端读写检查实际结果。设备号不同不代表存储容量独立。不同视图之间文件监听通知可能有差异。更新时需用 [Windows 打包脚本](tools/build-windows.sh) 或 [Linux 打包脚本](tools/build-linux.sh) 配套发布完整客户端和镜像脚本。新建 WSL 镜像增加 `mount` 包，已有发行版及复用 `WSL_TGZ` 时沿用原有工具。无需改接口或迁移项目文件。
+
 ## 注意
 
 - 容器必须带 `--cap-add NET_ADMIN`，否则防火墙装不上，容器会拒绝启动。
@@ -126,7 +163,9 @@ docker compose logs     # 里面有管理后台令牌、VNC 密码
 环境默认不预装 agent。环境后台「Agent」页一键安装 Claude Code、Codex、Gemini CLI、Cursor、Copilot、opencode、Qwen Code、Kimi，安装过程实时显示。
 npm 程序包由电脑本机从国内镜像下载、放进环境的 npm 缓存再安装（环境自己的流量照样全走代理）。清单在 `image/rootfs/usr/local/lib/cbox/agents.py`。
 
-**agent 知道自己在哪**：环境说明（`image/rootfs/usr/local/share/easycc/agent-guide.md`）每次启动由 `cbox-agentenv` 装进 Claude Code 的系统级 `/etc/claude-code/CLAUDE.md`，以及 Codex / Gemini / Qwen / opencode 的全局说明文件（只替换带标记的一段）。核心意思：这里只是 agent 的轻量运行环境（内存小、项目从电脑挂载），读写代码、git 在这里做；装依赖、构建、测试、开发服务器到电脑上做（`ssh host`，技能 `easycc-host`）；外网被关时如实告诉用户，不要绕过。`easycc-env` 输出实时现状（资源、项目在电脑上的路径、能否连电脑、外网状态），Claude Code 每个会话开始时由钩子（`/etc/claude-code/managed-settings.json`）自动带上。
+**助手执行范围**。除家用桌面外，[启动脚本](image/rootfs/usr/local/sbin/cbox-agentenv) 每次启动将[共用说明](image/rootfs/usr/local/share/easycc/agent-guide.md) 写入 Codex、Gemini、Qwen 和 opencode 的全局说明文件，只替换带标记的段落。Claude Code 的 `/etc/claude-code/CLAUDE.md` 和开场提示明确这台低配 Linux 主机仅用于运行 Claude Code，不在这里搭建开发环境。这是执行指引，不限制安装其他软件。允许读写共享项目和轻量检查，安装依赖、构建、完整测试和启动服务应在用户电脑上执行，SSH 需授权。
+
+[会话提示](image/rootfs/usr/local/bin/easycc-env) 通过 `/etc/claude-code/managed-settings.json` 的 `SessionStart` 调用 `easycc-env --hook session`，提示用途、文件共享、权限、SSH 授权及断网状态，不主动列出实例名、容器类型、宿主机用户名、项目绝对路径和硬件清单。手动运行 `easycc-env` 或 `easycc-env --json` 仍可查详细状态，JSON 字段不变。该调整不改变系统检测结果。
 
 ### 环境内的模拟 GPS
 
@@ -147,9 +186,29 @@ ln -s ~/.claude/skills/easycc-location/scripts/easycc-location ~/.local/bin/easy
 
 每次查询会通过环境网卡向 IPinfo 发起一次 HTTPS 请求。只有最近 10 分钟内的联网检查通过，且查询前后的出口都与 IPinfo 看到的地址一致，才返回城市级近似坐标。查询结果会标明模拟来源，在 Claude Code 中调用时会进入会话。此功能不修改系统 GPS、浏览器权限或服务端的地区判断。
 
+## 硬件预设
+
+在「新建环境」或「编辑环境 → 硬件」选择预设。开发、浏览器和家用桌面环境都可使用。新建和旧环境默认保留「自定义」，不会按现有数值自动匹配预设。
+
+| 选项 | 接口值 | CPU 配额 | 内存上限 | 桌面分辨率（像素） |
+| --- | --- | --- | --- | --- |
+| 入门电脑 | `entry` | 2 核 | 4 GiB | 1366 × 768 |
+| 普通电脑 | `standard` | 4 核 | 8 GiB | 1600 × 900 |
+| 办公电脑 | `office` | 4 核 | 8 GiB | 1920 × 1080 |
+| 自定义 | `custom` | 手选或新建时随机 | 新建默认 4 GiB | 在「浏览器」选择或新建时随机 |
+
+选前三档时，CPU、内存和分辨率由预设决定，自动伸缩跳过这个环境。已运行的环境保持当前配额，重启后应用新配置。切回自定义可编辑各项并恢复跟随全局伸缩开关。更换机器身份保留已保存的固定预设。CPU 配额限制可用算力，应用读到的核心数可能不同。预设不会隐藏容器或虚拟机信息，也不会增加宿主机或底层虚拟机的可用资源。
+
+### 管理接口与存储
+
+- 沿用本机管理器登录权限。`GET /api/system` 返回 `hardwarePresets`，以三档固定预设的接口值为键，每档含 `label`、`cpus`、`memory`、`screen` 四个字符串。`GET /api/envs` 在 `envs[]` 中返回 `hardwarePreset` 和已保存的资源值。
+- `POST /api/envs` 和 `POST /api/envs/{name}/edit` 接收可选非空字符串 `hardwarePreset`，例如在原表单中加 `"hardwarePreset":"entry"`。省略时新建用 `custom`，编辑沿用原值。固定预设覆盖同时提交的三项数值。成功返回 `ok=true` 和 `message`，新建另含 `name`。无效值返回 `ok=false`、`field=hardwarePreset` 和错误提示，不写配置。
+- [管理服务](manager/cbox_manager.py) 将预设写入实例的 `meta.env` 中的 `HARDWARE_PRESET`，缺省按 `custom` 处理。启动仍读取 `CPUS`（核）、`MEMORY`（如 `4G`）及 `conf/config.env` 的 `SCREEN`（如 `1366x768`）。`POST /api/envs/{name}/clone` 继承预设。[导出与导入](manager/cbox_transfer.py) 通过版本 1 清单的 `settings.hardwarePreset` 保留选项，旧包缺字段时沿用自定义。旧客户端只使用资源值，仍可能自动伸缩。
+- [管理界面](manager/web/index.html)、管理服务和导入导出模块一起更新即可。无需数据迁移或重建镜像，命令行参数不变。
+
 ## 资源伸缩与休眠
 
-- **按负载伸缩**（Docker、Podman、easyCC 虚拟机）：CPU 持续用满、内存接近上限时自动加配额，最多到设置值的 2 倍，闲下来收回。只调配额，环境里看到的核数不变。
+- **自定义硬件按负载伸缩**（Docker、Podman、easyCC 虚拟机）：CPU 持续用满、内存接近上限时自动加配额，最多到设置值的 2 倍，闲下来收回。只调配额，环境里看到的核数不变。
 - **空闲休眠**（所有运行时）：没有 SSH / 桌面 / 后台连接、没有 agent 在跑、CPU 也闲着，超过设定时间（默认 30 分钟）就停下环境，内存全部还给电脑，数据都在。
 - **自动唤醒**：点启动、打开链接、SSH 或 VS Code 连接时唤醒（`~/.easycc/ssh_config` 里的 `Match … exec` 调 `easycc wake`）。
 - Apple 的虚拟化框架不会把客户机释放的内存还给 macOS，所以 Mac 上省内存靠休眠，不靠内存气球。
@@ -169,6 +228,38 @@ ln -s ~/.claude/skills/easycc-location/scripts/easycc-location ~/.local/bin/easy
 | `vm/` | Mac 虚拟机、启动脚本和跨平台网关 |
 | `tools/` | 打包和构建工具 |
 | `site/` | 官网 |
+
+## 环境管理器变更记录
+
+2026-12-26 及以前的条目于 2026-12-26 按提交记录补录。日期按北京时间列出，代码入口为 [管理服务](manager/cbox_manager.py) 和 [管理界面](manager/web/index.html)。安装包和补丁覆盖范围另见各版本说明。
+
+### 运行环境、镜像和启动恢复
+
+- **2026-12-28** [0.10.7 预览版](releases/0.10.7/NOTES.md) 已发布四个完整安装包到官网，覆盖下列同日开发记录。升级需停止旧环境和 Mac 旧虚拟机。复用已校验的 0.10.6 Windows WSL 底包及 Linux Python 运行时，Windows 包仍使用原底包的挂载工具。Mac 两架构更新系统镜像。四个安装包按[完整校验清单](releases/0.10.7/SHA256SUMS.txt)验证，GitHub [发布流程](.github/workflows/preview-0.10.7.yml) 由 `release/0.10.7` 触发，从上版安装包和[差量清单](releases/0.10.7/patches.sha256)重建，校验后发布到 `v0.10.7`。
+- **2026-12-28** 发版复测通过 133 项。Apple 芯片 Mac 实机离线新建环境，`df` 分别显示 projects、users，设备号 31、30，双向文件读写、2 核及 4 GiB 配额、Claude Code 提示脚本通过。两版 DMG 和本地签名通过。Intel 版经 Rosetta、Linux 包和 Windows 底包分别通过管理模块载入检查。仍待验证 Intel Mac、Windows WSL2、原生 Linux 容器端到端使用和真实 Claude Code 会话。
+
+- **2026-12-28** 将独立项目盘从 Mac 扩展到 [Windows 和 Linux](#windows-和-linux-项目盘)。原先这两端总是直接绑定原目录，同盘时无法区分设备。现在先检查设备号，再按平台尝试独立挂载，兼容回退可关闭。已开发，未发版、未上线。Shell 语法检查与 `python3 -m unittest discover -s tests` 133 项通过，含[项目盘回归](tests/test_project_drive.py)。Linux 用临时 bindfs 单用户挂载实测设备号、双向读写及卸载，另验证默认跨用户权限不足时的回退和强制模式报错。WSL 路径和命令使用模拟测试，待实测 Windows DrvFS、Docker / Podman 容器内挂载生命周期及完整安装包。
+
+- **2026-12-28** Mac 内置虚拟机将原先共用的共享设备拆为用户盘和[项目盘](#mac-独立项目盘)，保留双端原地读写，避免项目盘与用户目录在系统统计中混为一盘。同步调整启动检查、打包版本和[桌面入口](image/rootfs/usr/local/bin/cbox-desktop)。[项目盘测试](tests/test_project_drive.py) 覆盖模拟挂载、旧版本拦截、命令行路径和桌面初始化。
+- **2026-12-28** [助手说明](#环境里的-ai-agent) 和 [SSH 技能](image/rootfs/usr/local/share/easycc/skills/easycc-host/SKILL.md) 从主动介绍容器及电脑信息改为说明低配主机的用途和操作边界。[会话测试](tests/test_agent_context.py) 覆盖自动提示和手动 JSON 查询。两项变动均已开发，未发版、未上线。Shell 语法检查和全量 127 项测试通过。Alpine 全新构建超时，改用已有 amd64 和 arm64 系统镜像副本更新启动脚本，两版均通过文件系统和压缩回读校验。本地打包材料已更新到 `dist/vm/<架构>/`，原系统镜像和版本文件备份在 `dist/vm-backup/<架构>/<原哈希>/`，这些构建产物不随 Git 提交。待验证 Mac 编译、实机启动、双向文件读写、设备号及真实 Claude Code 会话。
+
+- **2026-12-28** 为便于单独限制环境资源，在客户端新增[三档硬件预设](#硬件预设)。原先各环境统一跟随全局伸缩开关，现在固定预设独立停用伸缩，克隆、导入导出和更换机器身份保留选择。已开发，未发版、未上线。`python3 -m unittest discover -s tests` 通过 121 项，含[预设回归](tests/test_hardware_presets.py)和模拟负载测试。本机 Firefox 在演示模式下验证了新建、切换、保存与编辑。待在实际 Docker、Podman、Mac 虚拟机和 Windows WSL2 中核验启动配额与桌面分辨率。
+
+- **2026-12-26**（`e729bf4`）修复崩溃后遗留文件导致的运行状态误判。Mac 的 `vm_up()` 同时检查 `docker.sock` 的类型、`vm.pid` 中的进程号和进程是否存在。Windows 启动时等待 Docker 服务可用，检查失败时保留已有镜像，避免把暂时不可用当作需要重新导入。回归入口为 [test_runtime_recovery.py](tests/test_runtime_recovery.py)。
+- **2026-12-25**（`dce5692`、`20d4483`、`4bd6ba3`）首次运行增加准备进度和就绪检查。Windows 支持续传及取消排队任务，Mac 在休眠、重启和界面漏掉进度时重新检查并复用已验证镜像。验证入口为 [启动流程](tests/test_runtime_setup.py)、[Mac 镜像](tests/test_mac_image.py) 和 [Windows 镜像](tests/test_windows_image.py)。
+
+### 桌面、浏览器和客户端更新
+
+- **2026-12-25**（`e98eed8`、`bfafc6a`、`091ad45`）修复 Windows 编辑器识别和 WSL 终端启动。环境内的浏览器可以单独打开或切回前台。Mac 虚拟机按所选浏览器准备 Chrome，不再静默替换成 Firefox。参见 [浏览器窗口](tests/test_browser_view.py) 和 [Chrome 准备流程](tests/test_vm_chrome.py)。
+- **2026-12-25**（`cd2aefd`、`530325b`）0.10.5 起支持签名热更新和回退。Windows 0.10.5、0.10.6 的管理器无法正常进入时可按[补丁说明](tools/HOTFIX.md)核对离线恢复条件。首次使用步骤见 [0.10.6 说明](releases/0.10.6/NOTES.md)。
+- **2026-12-24**（`59b394b`、`4c1c5db`、`ed86b0d`）增加离线桌面与地区设置，按环境隔离桌面会话文件，支持可选的城市级模拟位置。位置结果中 `simulated` 为布尔值，`latitude`、`longitude` 分别为纬度和经度。参见 [位置测试](tests/test_location.py)。
+
+### 网络设置与设备共享
+
+- **2026-12-25**（`f5888f6`、`c48db61`、`8e523b7`）各环境分别管理局域网 TCP 权限，手机共享的生命周期独立于桌面窗口。配置文件为实例目录中的 `lan.json`。布尔值 `inbound`、`outbound` 分别控制两个方向，默认都关闭。`ips` 为去重的私有 IPv4 地址字符串数组，默认空，最多 64 项。开启任一方向前必须有地址。更改策略时会停止旧共享和隧道。见 [局域网测试](tests/test_lan.py) 和 [手机共享测试](tests/test_phone.py)。
+- **2026-12-24 至 25**（`7f0465c`、`ed86b0d`、`69c5cf9`、`4a0809c`、`3d2317d`）代理库加入编辑校验和独立节点，更新订阅域名解析与单节点连接诊断。界面中的 `relayId` 标识所选节点，`nodeDoh` 是可选布尔项。连接测试支持取消。回归入口为 [节点配置](tests/test_clash.py) 和 [时延测试](tests/test_relay_latency.py)。
+
+本次补录核对了代码、提交和测试入口，未重新执行各平台运行测试。后续按上述模块更新使用说明，记录实际日期、字段变化、兼容范围、验证结果和交付状态。
 
 ## 参与
 

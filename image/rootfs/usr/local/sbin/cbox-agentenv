@@ -68,7 +68,8 @@ PY
 
 install_guides() {
   install -d -m 755 /etc/claude-code
-  install -m 644 "$SHARE/agent-guide.md" /etc/claude-code/CLAUDE.md
+  sed 's/仅用于运行 AI 编程助手/仅用于运行 Claude Code/' "$SHARE/agent-guide.md" > /etc/claude-code/CLAUDE.md
+  chmod 644 /etc/claude-code/CLAUDE.md
   # 技能：整个目录是 easyCC 的，直接覆盖
   install -d -o dev -g "$G" "$H/.claude" "$H/.claude/skills"
   rm -rf "$H/.claude/skills/easycc-host"

@@ -777,7 +777,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
           <button class="btn" style="margin-top:12px" onclick="showRuntime()">运行时引导</button>
         </div>
         <div class="card"><h3>资源</h3>
-          <div class="row" style="justify-content:space-between"><span>按负载自动加减 CPU / 内存<br><span class="help">忙的时候最多加到设置值的 2 倍，闲下来收回（Docker / Podman / easyCC 虚拟机）</span></span><label class="switch"><input type="checkbox" id="sElastic"><i></i></label></div>
+          <div class="row" style="justify-content:space-between"><span>按负载自动加减 CPU / 内存<br><span class="help">仅适用于自定义硬件，忙时最多加到设置值的 2 倍，闲下来收回</span></span><label class="switch"><input type="checkbox" id="sElastic"><i></i></label></div>
           <div class="f" style="margin-top:12px"><label>闲置多久自动休眠</label><select class="in" id="sSleep"><option value="0">不休眠</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option></select>
             <div class="help">没有连接、没有 agent 在跑、CPU 也闲着才算闲置。休眠 = 停下环境把内存全部还给电脑（Mac 上虚拟机用过的内存只有停下才还），数据都在；启动、打开或 SSH / VS Code 连接时自动唤醒</div></div>
         </div>
@@ -872,7 +872,7 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
       <div class="g2">
         <div class="f"><label>浏览器</label><select class="in" id="eBrowser"><option value="firefox">Firefox</option><option value="chrome">Google Chrome</option></select>
           <div class="help" id="browserAvailability">不同浏览器的登录数据各自独立</div></div>
-        <div class="f"><label>分辨率</label><select class="in" id="eScreen"><option value="">随机（常见分辨率）</option><option>1920x1080</option><option>1536x864</option><option>1440x900</option><option>1366x768</option><option>1680x1050</option><option>1600x900</option><option>1600x1000</option><option>1280x800</option><option>2560x1440</option></select></div>
+        <div class="f"><label for="eScreen">分辨率</label><select class="in" id="eScreen"><option value="">随机（常见分辨率）</option><option>1920x1080</option><option>1536x864</option><option>1440x900</option><option>1366x768</option><option>1680x1050</option><option>1600x900</option><option>1600x1000</option><option>1280x800</option><option>2560x1440</option></select><div class="help" id="screenHint" hidden>由「硬件」里的预设决定</div></div>
         <div class="f"><label>时区</label><input class="in mono" id="eTz" list="tzs" placeholder="自动（跟随出口 IP）"></div>
         <div class="f"><label>语言</label><input class="in mono" id="eLang" placeholder="自动（跟随出口国家）"></div>
       </div>
@@ -881,11 +881,15 @@ select.in{-webkit-appearance:none;appearance:none;padding-right:34px;text-overfl
       <div class="row" style="justify-content:space-between"><span>启动后自动打开浏览器</span><label class="switch"><input type="checkbox" id="eAuto" checked><i></i></label></div>
     </div>
     <div class="dsec" id="s-hw">
-      <div class="g2">
-        <div class="f"><label>CPU 核数</label><select class="in" id="eCpus"><option value="">随机</option><option>2</option><option>4</option><option>6</option><option>8</option></select></div>
-        <div class="f"><label>内存</label><select class="in" id="eMem"><option>2G</option><option selected>4G</option><option>6G</option><option>8G</option><option>12G</option></select></div>
+      <div class="f"><label for="ePreset">硬件预设</label>
+        <select class="in" id="ePreset" aria-describedby="presetHelp"></select>
+        <div class="help" id="presetHelp" role="status"></div>
       </div>
-      <div class="help" style="margin-bottom:var(--sp-3)">网页读到的核数就是这里的；改了重启环境后生效</div>
+      <div class="g2">
+        <div class="f"><label for="eCpus">CPU 配额（核）</label><select class="in" id="eCpus"><option value="">随机</option><option>2</option><option>4</option><option>6</option><option>8</option></select></div>
+        <div class="f"><label for="eMem">内存上限</label><select class="in" id="eMem"><option>2G</option><option selected>4G</option><option>6G</option><option>8G</option><option>12G</option></select></div>
+      </div>
+      <div class="help" style="margin-bottom:var(--sp-3)">CPU 配额限制可用算力，软件看到的核数可能不同。更改后重启环境生效。</div>
       <div class="row" id="personaRow" style="justify-content:space-between"><span>机器身份<br><span class="help">网卡 MAC、主机名、machine-id、字体组合与渲染，每个环境不同、一直不变</span></span><button class="btn sm" onclick="resetPersona()">换一组</button></div>
     </div>
   </div>
@@ -1567,7 +1571,31 @@ function setKind(k){eKind=k;
   if(!editing&&k==="desktop"){$("eAuto").checked=false;setPMode("offline")}document.querySelectorAll("#kindCards .tc").forEach(c=>c.classList.toggle("on",c.dataset.k===k));
   $("tabProj").textContent=k!=="dev"?"文件夹（可选）":"项目目录";
   $("eDir").placeholder=k!=="dev"?"可选：留空就用独立文件夹（下载的文件在这里）":"~/code/my-app";$("rootF").style.display=(k!=="dev"||editing)?"none":""}
+function setupHardware(env){
+  const presets=SYS.hardwarePresets||{}, picker=$("ePreset");
+  picker.replaceChildren(new Option("自定义","custom"));
+  for(const [key,p] of Object.entries(presets)){
+    picker.add(new Option(p.label+" · "+p.cpus+" 核 / "+p.memory+" / "+p.screen.replace("x"," × "),key));
+  }
+  picker.value=env?.hardwarePreset||"custom";
+  const fields={cpus:$("eCpus"),memory:$("eMem"),screen:$("eScreen")};
+  const custom={cpus:env?.cpus||"",memory:env?.memory||"4G",screen:env?.screen||""};
+  function paint(){
+    const preset=presets[picker.value], values=preset||custom;
+    for(const [key,field] of Object.entries(fields)){
+      field.value=values[key];
+      if(field.selectedIndex<0)field.add(new Option(values[key],values[key],false,true));
+      field.disabled=!!preset;
+    }
+    $("screenHint").hidden=!preset;
+    $("presetHelp").textContent=preset?"固定 CPU 和内存配额，不自动扩容。切回自定义可手动调整。":"资源伸缩跟随全局设置。分辨率可在「浏览器」中调整。";
+  }
+  for(const [key,field] of Object.entries(fields))field.onchange=()=>{custom[key]=field.value};
+  picker.onchange=paint;
+  paint();
+}
 async function openEditor(env){
+  if(!SYS.hardwarePresets)await loadSystem();
   if(!env&&(rtError||rtJob?.state==="running"||rtJob?.state==="queued"))return showRuntime();
   editing=env?env.name:null;await loadProxies(true);
   $("dTitle").textContent=env?"编辑环境 · "+env.name:"新建环境";$("bSave").textContent=env?"保存":"创建";
@@ -1580,7 +1608,7 @@ async function openEditor(env){
   $("eUser").value=env&&!env.proxyId?env.proxy.user:"";$("ePass").value="";$("ePass").placeholder=env&&env.proxy.hasPass?"•••••• 不改就留空":"";
   $("eDir").value=env?env.path:"";$("eRoot").value="";setKind(env?env.kind:"dev");$("kindF").style.display=env?"none":"";
   $("eTz").value=env?env.tzOverride:"";$("eLang").value=env?env.acceptLanguage:"";$("eExpect").value=env?env.expectIP:"";$("eRule").value=env&&env.exitRule||"country";$("eRelay").value=env&&!env.relayId?env.relay||"":"";
-  $("eScreen").value=env&&env.screen?env.screen:"";if(env&&env.screen&&$("eScreen").value!==env.screen){$("eScreen").insertAdjacentHTML("beforeend",`<option>${esc(env.screen)}</option>`);$("eScreen").value=env.screen}$("eBrowser").value=env&&env.browser||"firefox";$("personaRow").style.display=env?"":"none";EDITING=env&&env.name;$("eCpus").value=env&&env.cpus?env.cpus:"";$("eMem").value=env&&env.memory?env.memory:"4G";
+  setupHardware(env);$("eBrowser").value=env&&env.browser||"firefox";$("personaRow").style.display=env?"":"none";EDITING=env&&env.name;
   const browser=$("eBrowser"),available=$("browserAvailability"),chrome=browser.querySelector('option[value="chrome"]');
   chrome.disabled=false;chrome.textContent="Google Chrome";
   const browserHint=()=>{available.textContent=SYS.runtime==="vm"&&browser.value==="chrome"?"首次使用 Chrome 需下载约 148 MiB，已有环境点地球图标可安装。":"不同浏览器的登录数据各自独立"};
@@ -1622,7 +1650,7 @@ async function testDrawerProxy(){
 async function pickFolder(id){const r=await api("/api/pick-folder",{start:$(id).value});if(r.ok)$(id).value=r.path;else if(r.message)toast(r.message)}
 async function saveEnv(){
   const body=Object.assign({name:$("eName").value.trim(),group:$("eGroup").value.trim(),note:$("eNote").value.trim(),dir:$("eDir").value.trim(),root:$("eRoot").value.trim(),
-    tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:manualRelay(),udp:$("eUDP").checked,screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
+    tzOverride:$("eTz").value.trim(),acceptLanguage:$("eLang").value.trim(),expectIP:$("eExpect").value.trim(),exitRule:$("eRule").value,relay:manualRelay(),udp:$("eUDP").checked,hardwarePreset:$("ePreset").value,screen:$("eScreen").value,browser:$("eBrowser").value,cpus:$("eCpus").value,memory:$("eMem").value,
     lan:{inbound:$("eLanIn").checked,outbound:$("eLanOut").checked,ips:$("eLanIPs").value},
     virtualGPS:$("eGPS").checked,autostartBrowser:$("eAuto").checked,forwardLocalhost:$("eFwd").checked,keepAwake:$("eAwake").checked,startNow:$("eStart").checked,kind:eKind},drawerProxy());
   if(!editing&&!body.name){dtab("base");toast("请填环境名称");return}
@@ -2504,7 +2532,7 @@ function clashReset(){if(confirm("换一个新链接？手机上导入过的旧�
 /* ---------- 机器身份 ---------- */
 let EDITING=null;
 async function resetPersona(){if(!EDITING)return;
-  if(!confirm("给 "+EDITING+" 换一组新的机器身份？\n\n网卡 MAC、主机名、machine-id、字体组合、分辨率、核数都会变，网站会把它当成一台新电脑，已登录的网站可能要求重新验证。重启环境后生效。"))return;
+  if(!confirm("给 "+EDITING+" 换一组新的机器身份？\n\n网卡 MAC、主机名、machine-id、字体组合会改变。已保存的硬件预设保持不变，自定义配置会重新随机选择分辨率和 CPU 配额。已登录的网站可能要求重新验证。重启环境后生效。"))return;
   const r=await api(`/api/envs/${EDITING}/persona-reset`,{});toast(r.message);closeAll();loadEnvs()}
 /* ---------- 轮询 ---------- */
 let fastUntil=0;function pollFast(){fastUntil=Date.now()+60000}

@@ -56,6 +56,7 @@ usage() {
   rm <名字> [--purge]   删除容器；--purge 连同浏览器、Claude 登录、Kiteline 配对等数据一起删
 
 运行时：自动选 easyCC 虚拟机 → Docker → Podman，可用环境变量 EASYCC_RUNTIME=docker|podman|vm 指定。
+Linux / WSL2 项目盘：EASYCC_PROJECT_DRIVE=auto（默认）|required（必须独立）|direct（直接挂载）。
 EOF
 }
 
@@ -99,9 +100,10 @@ pick_runtime() {
 RT=""
 vm_running() { [ -S "$VMDIR/docker.sock" ] && docker version >/dev/null 2>&1; }
 vm_start() {
-  grep -q '^isolated=1 ' "$APP_VM/VERSION" || die "需要新版 easyCC 虚拟机系统"
+  grep -q '^isolated=1 projects=1 ' "$APP_VM/VERSION" || die "需要新版 easyCC 虚拟机系统"
   if vm_running; then
     [ -s "$VMDIR/isolated" ] && cmp -s "$VMDIR/isolated" "$VMDIR/vm.pid" || die "请先执行 easycc vm stop，停止旧版虚拟机"
+    cmp -s "$APP_VM/VERSION" "$VMDIR/disk.version" || die "虚拟机系统已更新，请先执行 easycc vm stop 再启动"
     return
   fi
   mkdir -p "$VMDIR"
@@ -250,7 +252,12 @@ cmd_build() {
   case "$ARCH" in amd64|arm64) ;; *) die "--arch 只能是 amd64 或 arm64" ;; esac
   need_rt; check_rosetta
   if [ "$VM" = 1 ] || [ "${EASYCC_WSL:-}" = 1 ]; then load_offline_image; return; fi
-  echo "ARCH=$ARCH" > "$BASE/settings.env"
+  # 保留项目盘策略等其他设置。
+  local settings_tmp
+  settings_tmp="$(mktemp "$BASE/settings.env.XXXXXX")"
+  if [ -f "$BASE/settings.env" ]; then awk '!/^ARCH=/' "$BASE/settings.env" > "$settings_tmp"; fi
+  printf 'ARCH=%s\n' "$ARCH" >> "$settings_tmp"
+  mv "$settings_tmp" "$BASE/settings.env"
   py="${EASYCC_PYTHON:-$(command -v python3 || true)}"
   if [ -n "$py" ] && [ -f "$ROOT/tools/base-image.py" ] && [ -z "${EASYCC_BASE_IMAGE:-}" ]; then
     ensure_base
@@ -435,7 +442,7 @@ cmd_start() {
   local py="${EASYCC_PYTHON:-python3}" ident proj="$ROOT_DIR" home="$d/home" guest="$d/guest" sock="$d/sock"
   ident="$("$py" -I -B "$ROOT/manager/cbox_nic.py" "$d" "$ROOT_DIR" "$VM")" || die "网卡配置失败"
   if [ "$VM" = 1 ]; then
-    proj="/mnt/easycc/$ident-projects"; home="/mnt/easycc/$ident-home"
+    proj="/mnt/easycc-projects/$ident-projects"; home="/mnt/easycc/$ident-home"
     guest="/mnt/easycc/$ident-conf"; sock="/run/easycc/$ident"
   fi
   # 旧环境镜像离线更新。不给构建进程或工作环境任何默认网络。
@@ -447,8 +454,18 @@ cmd_start() {
   if [ "${EASYCC_WSL:-}" = 1 ]; then
     sock="/run/easycc/$name"; mkdir -p "$sock"; chmod 700 "$sock"
   fi
-  local args=(run -d --name "$(cname "$name")" --network none --device /dev/net/tun --cap-add NET_ADMIN --cap-drop NET_RAW
-    -v "$proj:/projects" -v "$home:/home/dev" -v "$guest:/etc/cbox" -v "$sock:/run/private/sock"
+  local runner=("$RT" run)
+  local mounts=(-v "$proj:/projects" -v "$home:/home/dev" -v "$guest:/etc/cbox")
+  if [ "$VM" = 1 ]; then
+    # --mount rejects missing sources instead of creating empty folders.
+    mounts=(--mount "type=bind,src=$proj,dst=/projects" --mount "type=bind,src=$home,dst=/home/dev"
+            --mount "type=bind,src=$guest,dst=/etc/cbox")
+  elif [ "$(uname -s)" = Linux ]; then
+    mounts=(-v "$home:/home/dev" -v "$guest:/etc/cbox")
+    runner=("$py" -I -B "$ROOT/manager/project_drive.py" "$proj" "$home" "${EASYCC_PROJECT_DRIVE:-auto}" "$RT")
+  fi
+  local args=(-d --name "$(cname "$name")" --network none --device /dev/net/tun --cap-add NET_ADMIN --cap-drop NET_RAW
+    "${mounts[@]}" -v "$sock:/run/private/sock"
     -e "NIC_MAC=$(persona_mac "$seed")" -e "INSTANCE=$name" -e "HOST_ROOT=$ROOT_DIR" -e "HOST_VNC_PORT=$PORT" -e "HOST_SSH_PORT=$SSH_PORT" -e "CBOX_RUNTIME=$RT"
     --platform "linux/$ARCH" --cpus "$CPUS" -m "$MEMORY" --shm-size 1g --hostname "$(persona_host "$seed")"
     --sysctl net.ipv6.conf.all.disable_ipv6=1)
@@ -459,9 +476,9 @@ cmd_start() {
   # Do not let Docker inject proxies from ~/.docker/config.json.
   if [ "$RT" = docker ]; then
     mkdir -p "$BASE/_docker"
-    DOCKER_CONFIG="$BASE/_docker" docker "${args[@]}" "$tag" >/dev/null
+    DOCKER_CONFIG="$BASE/_docker" "${runner[@]}" "${args[@]}" "$tag" >/dev/null
   else
-    "$RT" "${args[@]}" --http-proxy=false "$tag" >/dev/null
+    "${runner[@]}" "${args[@]}" --http-proxy=false "$tag" >/dev/null
   fi
   start_portfwd "$name"
   say "等待网络自检…"

@@ -1,6 +1,6 @@
 #!/bin/sh
 # easyCC 虚拟机（macOS 12–25 用）：PID 1 启动脚本。挂文件系统、联网、共享目录，启动 Docker 和宿主机通信代理。
-# 内核参数：easycc.share=<虚拟机状态目录在 Mac 上的路径>（通过 virtiofs 共享进来的 /Users 下）
+# users 共享各环境的 home 和配置，projects 单独共享项目根目录。
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc 2>/dev/null; mount -t sysfs sysfs /sys 2>/dev/null
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
@@ -28,7 +28,20 @@ if [ -b /dev/vdb ]; then
   tune2fs -l /dev/vdb >/dev/null 2>&1 || { echo "初始化数据盘"; mkfs.ext4 -q -F -L easycc-data /dev/vdb; }
   mount -t ext4 /dev/vdb /var/lib/docker && { resize2fs /dev/vdb >/dev/null 2>&1 & }
 fi
-mkdir -p /mnt/easycc; mount -t virtiofs users /mnt/easycc || echo "共享目录挂载失败"
+# Do not start Docker on empty directories after a failed share mount.
+mount_shares() {
+  mkdir -p /mnt/easycc /mnt/easycc-projects || return 1
+  mount -t virtiofs users /mnt/easycc || return 1
+  mount -t virtiofs projects /mnt/easycc-projects || return 1
+  user_dev=$(stat -c %d /mnt/easycc) || return 1
+  project_dev=$(stat -c %d /mnt/easycc-projects) || return 1
+  [ "$user_dev" != "$project_dev" ]
+}
+if ! mount_shares; then
+  echo "用户盘或项目盘未独立挂载，虚拟机停止启动" | tee /dev/console
+  poweroff -f
+  while :; do sleep 60; done
+fi
 # macOS 13+ Apple 芯片：Mac 共享了 Rosetta，注册成 x86_64 程序的解释器，amd64 容器（含 Kiteline）也能跑
 mkdir -p /mnt/rosetta
 if mount -t virtiofs rosetta /mnt/rosetta 2>/dev/null; then
